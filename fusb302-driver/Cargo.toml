@@ -1,0 +1,11 @@
+[package]
+name = "fusb302-driver"
+version = "0.1.0"
+edition = "2024"
+description = "Async I2C driver for the onsemi FUSB302B USB Type-C controller."
+license = "MIT OR Apache-2.0"
+publish = false
+categories = ["embedded", "hardware-support", "no-std"]
+
+[dependencies]
+embedded-hal-async.workspace = true

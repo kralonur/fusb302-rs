@@ -1,0 +1,9 @@
+[workspace]
+members = ["fusb302-driver", "fusb302-pd"]
+resolver = "3"
+
+[workspace.dependencies]
+crc = "3.4.0"
+embedded-hal-async = "1.0.0"
+fusb302-driver = { path = "fusb302-driver", version = "0.1.0" }
+thiserror = "2.0.21"
