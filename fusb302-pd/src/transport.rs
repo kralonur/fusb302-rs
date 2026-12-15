@@ -2,7 +2,7 @@
 //! AMS classification and a monotonic millisecond clock. No software retries.
 
 mod adapter;
-pub use adapter::{Platform, Sink};
+pub use adapter::{CableStart, Platform, Sink};
 
 use crate::{
     Frame, FrameError, MAX_FRAME_BYTES, ReadError, Sop, arbitration::Access, is_good_crc,

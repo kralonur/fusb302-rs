@@ -1,4 +1,10 @@
-//! SOP-only adapter for the maintained usbpd-traits fork.
+//! Sink adapter for the maintained usbpd-traits fork.
+
+mod bist;
+mod cable;
+mod identity;
+
+pub use cable::CableStart;
 
 use super::{Error, Start, State, Transport, Tx, fault};
 use crate::{
@@ -26,6 +32,25 @@ pub trait Platform {
     /// start a new exchange (PD §§7.2–7.3).
     fn access(&self, message: &[u8]) -> Access;
 
+    /// Authorize one SOP′ query only while Ready as the DFP and VCONN
+    /// Source under an explicit PD3 fixed 5 V contract. Check measured
+    /// vSafe5V, stable VCONN and cable state (PD §§6.1.3, 7.13, 8.6.1.2.1).
+    /// Must remain valid throughout the handoff; monitored on each poll.
+    fn cable_ready(&self) -> Option<CableStart> {
+        None
+    }
+
+    /// Confirm Ready, fixed PDO 1 and measured vSafe5V, and arm an
+    /// independent carrier cutoff that survives cancellation or I²C
+    /// failure. Only grant if entry within 300 ms of the request GoodCRC
+    /// and a 30–60 ms carrier are guaranteed (PD §7.31.6, Table 7.9).
+    fn arm_bist_cutoff(&mut self) -> bool {
+        false
+    }
+
+    /// Release the independent cutoff after verified carrier shutdown.
+    fn disarm_bist_cutoff(&mut self) {}
+
     /// Notify the supervisor to stop this session and reclaim the controller.
     /// Must be idempotent. Also called on reuse after cancelled in-flight I/O.
     fn on_halt(&mut self);
@@ -35,13 +60,22 @@ pub trait Platform {
 struct Message {
     bytes: [u8; HEADER_BYTES + MAX_OBJECTS * OBJECT_BYTES],
     len: usize,
+    observed_ms: u64,
 }
 
 impl Message {
-    fn from_frame(frame: Frame<'_>) -> Self {
+    fn carrier_request(&self) -> bool {
+        // PD Tables 6.2, 6.5, 6.23: non-extended BIST, one object.
+        // Only the BDO's high nibble is significant (0101 = carrier).
+        let header = u16::from_le_bytes([self.bytes[0], self.bytes[1]]);
+        header & 0xf01f == 0x1003 && self.bytes[5] >> 4 == 0b0101
+    }
+
+    fn from_frame(frame: Frame<'_>, observed_ms: u64) -> Self {
         let mut message = Self {
             bytes: [0; HEADER_BYTES + MAX_OBJECTS * OBJECT_BYTES],
             len: HEADER_BYTES + frame.data().len(),
+            observed_ms,
         };
         message.bytes[..HEADER_BYTES].copy_from_slice(&frame.header().to_le_bytes());
         message.bytes[HEADER_BYTES..message.len].copy_from_slice(frame.data());
@@ -50,7 +84,7 @@ impl Message {
 }
 
 /// One attached sink session. Hardware handles GoodCRC and retry; the
-/// protocol layer owns MessageIDs. Cable discovery and BIST are unsupported.
+/// protocol layer owns SOP MessageIDs. Cable discovery and BIST need opt-in.
 ///
 /// Receive cancellation during an idle [Platform::wait] is safe. Cancellation
 /// during controller I/O or a submitted TX ends the session. Supervise the
@@ -62,6 +96,9 @@ pub struct Sink<B, P> {
     // Never overwrite an unconsumed frame.
     inbox: [Option<Message>; 2],
     ack_ms: Option<u64>,
+    bist_request_ms: Option<u64>,
+    cable_active: bool,
+    cable_sent: bool,
 }
 
 impl<B, P: Platform> Sink<B, P> {
@@ -74,12 +111,15 @@ impl<B, P: Platform> Sink<B, P> {
             platform,
             inbox: [None, None],
             ack_ms: None,
+            bist_request_ms: None,
+            cable_active: false,
+            cable_sent: false,
         }
     }
 
     /// A pending TX outside a driver call means the caller cancelled it.
     pub fn halted(&self) -> bool {
-        !matches!(self.transport.state, State::Ready)
+        self.cable_active || !matches!(self.transport.state, State::Ready)
     }
 
     /// Take interrupt evidence accumulated by the transport, even after a halt.
@@ -113,7 +153,7 @@ impl<B, P: Platform> Sink<B, P> {
             return Err(DriverRxError::Discarded);
         }
         let slot = usize::from(self.inbox[0].is_some());
-        self.inbox[slot] = Some(Message::from_frame(frame));
+        self.inbox[slot] = Some(Message::from_frame(frame, self.platform.now_ms()));
         Ok(())
     }
 }
@@ -157,6 +197,7 @@ impl<B: GatedBus, P: Platform> Driver for Sink<B, P> {
     }
 
     async fn wait_for_vbus(&mut self) {
+        self.bist_request_ms = None;
         self.require_ready().await;
         loop {
             // Non-destructive level check only; VBUSOK is not vSafe5V
@@ -179,6 +220,7 @@ impl<B: GatedBus, P: Platform> Driver for Sink<B, P> {
     }
 
     async fn receive(&mut self, buffer: &mut [u8]) -> Result<usize, DriverRxError> {
+        self.bist_request_ms = None;
         self.require_ready().await;
         loop {
             if let Some(message) = self.inbox[0].take() {
@@ -189,6 +231,7 @@ impl<B: GatedBus, P: Platform> Driver for Sink<B, P> {
                     .get_mut(..message.len)
                     .ok_or(DriverRxError::Discarded)?;
                 out.copy_from_slice(&message.bytes[..message.len]);
+                self.bist_request_ms = message.carrier_request().then_some(message.observed_ms);
                 return Ok(out.len());
             }
             self.poll().await?;
@@ -199,6 +242,7 @@ impl<B: GatedBus, P: Platform> Driver for Sink<B, P> {
     }
 
     async fn transmit(&mut self, data: &[u8]) -> Result<(), DriverTxError> {
+        self.bist_request_ms = None;
         self.require_ready().await;
         let access = self.platform.access(data);
         let deferred = match access {
@@ -233,6 +277,21 @@ impl<B: GatedBus, P: Platform> Driver for Sink<B, P> {
                 }
             }
         }
+    }
+
+    async fn discover_cable(
+        &mut self,
+        next_tx_id: u8,
+        last_rx_id: Option<u8>,
+    ) -> Result<usbpd_traits::CableReport, DriverRxError> {
+        self.bist_request_ms = None;
+        self.require_ready().await;
+        self.discover(next_tx_id, last_rx_id).await
+    }
+
+    async fn transmit_bist_carrier(&mut self) -> Result<(), DriverTxError> {
+        self.require_ready().await;
+        self.carrier().await
     }
 
     async fn transmit_hard_reset(&mut self) -> Result<(), DriverTxError> {

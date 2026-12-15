@@ -4,6 +4,24 @@ Allocation-free USB PD framing and asynchronous sink transport for the FUSB302B.
 **DS** refers to [onsemi FUSB302B/D, Rev. 5 (August 2021)](https://www.onsemi.com/download/data-sheet/pdf/fusb302b-d.pdf).
 **PD** refers to USB Power Delivery R3.2 V1.2 (August 2026).
 
+**TC** refers to USB Type-C Release 2.5 (March 2026).
+
+## Fixed sink attachment
+
+`attach::SinkAttach` tracks a non-accessory receptacle sink. It does not
+write registers. With Rd on both pins and VCONN off, call `observe` with
+monotonic milliseconds, a settled CC1/CC2 measurement pair, and qualified
+VBUS at least every 3 ms. It requires one unambiguous Rp orientation for
+110 ms and detected VBUS. Brief opens are filtered for 15 ms; a missed
+scan restarts qualification (TC §4.5.2.2.4 and Table 4-34).
+
+After attachment keep Rd on the active pin. Call `observe_vbus` without
+rerouting CC. Use contract-appropriate disconnect thresholds and report
+loss within 40 ms including measurement latency; exclude resets and power
+role swaps (TC §4.5.2.2.5.2). On detach, end the session and reconfigure
+before scanning again. Neither the selected pin nor VBUSOK authorizes a
+load or establishes vSafe5V (DS Tables 10, 37).
+
 ## Framing
 
 Use `decode` for captures or `read_frame` at a known, completed RX boundary.
@@ -76,8 +94,8 @@ select orientation, flush a live FIFO or make an active port passive.
 Use the **same Git source and revision** for your protocol stack. Configure
 the attached sink as above, with SOP only. The adapter handles hardware
 retries, matching GoodCRC timing and up to two messages arriving during TX.
-It never passes cable traffic to the SOP protocol layer. Cable discovery and
-BIST carrier mode use the trait's unsupported defaults.
+It never passes cable traffic to the SOP protocol layer. The two extensions
+below are disabled by default.
 
 ```rust
 use fusb302_driver::{Fusb302, tx::GatedBus};
@@ -104,6 +122,44 @@ the 5 ms deadline completes the protocol request (PD §7.31.10.1); neither
 confirms that VBUS cycled. The application must handle transition to default
 and establish a fresh session. A Soft_Reset crossing TX is queued for the
 next receive; the transmit reports `Discarded`, not proof it was unsent.
+
+### One SOP′ Discover Identity attempt
+
+Only opt in through `Platform::cable_ready` when Ready as sink/DFP and
+already the VCONN Source, with an explicit PD3 fixed 5 V contract and
+measured vSafe5V (4.75–5.5 V, PD Table 4.8). Allow 50 ms from the later
+of VCONN and VBUS for the marker (TC Table 4-24). Keep monitoring both
+rails and the roles throughout. The adapter checks the active Rd, CC,
+TX and opposite VCONN routing, SOP-only filters and PD3 auto-retry
+configuration. It does not swap roles or turn VCONN on or off.
+
+Use `CableStart::Fresh` only for known fresh SOP′ state. After a VCONN
+swap use `AfterVconnSwap`: the adapter first synchronizes with SOP′
+Soft_Reset and Accept (PD §§6.1.3.2, 7.1.1). Both starts use the PD3
+SinkTxOK gate, even if the cable answers at PD2. The 50 ms VDM timer
+starts at the observed GoodCRC, not late TX confirmation (§7.31.11.1).
+SOP traffic takes priority and is queued with its original IDs.
+
+Normal returns restore and verify CONTROL1 and CONTROL3. `Deferred` means
+nothing was submitted. After submission, `Timeout` means no identity result,
+including interruption by SOP; it does **not** prove an unmarked cable.
+Do not automatically retry or recreate a session to reset cable IDs. No
+SOP″ discovery, mode entry, or power authorization is inferred from VDOs.
+After an error or cancellation, supervise recovery; SOP′ reception may
+still be enabled and VCONN remains the application's responsibility.
+
+### BIST Carrier Mode
+
+After delivering a carrier request, the adapter accepts one immediate
+`transmit_bist_carrier` call. `Platform::arm_bist_cutoff` must verify Ready,
+fixed PDO 1 and measured vSafe5V, bound request-to-start latency including
+FIFO time, and arm an **independent** shutdown that survives lost I²C or
+a cancelled future. Otherwise leave it disabled. The adapter targets 45 ms,
+clears and checks BIST_MODE2, resets local PD logic and ends the session
+without sending Hard Reset. The supervisor owns transition to default.
+This is not BIST Test Data mode (DS Tables 22–23, 25, 28; PD §§7.31.6,
+9.2.26.4.1.1). Verify actual carrier duration and automatic SOP′ GoodCRC
+on hardware before deployment.
 
 ## Recovery
 

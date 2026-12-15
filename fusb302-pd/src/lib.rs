@@ -9,6 +9,7 @@ use fusb302_driver::{Fusb302, register::status1};
 use thiserror::Error;
 
 pub mod arbitration;
+pub mod attach;
 mod extended;
 pub mod sniffer;
 pub mod transport;

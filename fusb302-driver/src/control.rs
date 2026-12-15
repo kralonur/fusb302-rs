@@ -143,6 +143,12 @@ impl Control3 {
     }
 }
 
+// DS Table 22: INT_MASK, HOST_CUR and AUTO_PRE are persistent.
+const CONTROL0_SETTINGS: u8 = 0b0010_1110;
+
+// DS Table 23: SOP filters and BIST_MODE2 are persistent.
+const CONTROL1_SETTINGS: u8 = 0b0111_0011;
+
 // DS Table 25: BIST, automatic resets and retries are persistent.
 const CONTROL3_SETTINGS: u8 = 0b0011_1111;
 
@@ -155,6 +161,12 @@ impl<B: I2c> Fusb302<B> {
     /// Replace CONTROL1 without flushing RX.
     pub async fn set_control1(&mut self, settings: Control1) -> Result<(), B::Error> {
         self.write(register::CONTROL1, settings.bits()).await
+    }
+
+    /// Verify the SOP filters and BIST_MODE2 without reading events (DS Table 23).
+    pub async fn control1_matches(&mut self, settings: Control1) -> Result<bool, B::Error> {
+        let [actual] = self.read(register::CONTROL1).await?;
+        Ok(actual & CONTROL1_SETTINGS == settings.bits())
     }
 
     /// Replace CONTROL2, including the toggle enable bit.
@@ -192,21 +204,27 @@ impl<B: I2c> Fusb302<B> {
         self.write(reg, (current & settings) | command).await
     }
 
+    /// Pulse TX_START after verifying BIST_MODE2 and an empty TX FIFO
+    /// (DS Tables 22–23, 38). Otherwise this can start a normal transmission.
+    /// The caller must arrange an independent cutoff before enabling BIST.
+    pub async fn start_bist_carrier(&mut self) -> Result<(), B::Error> {
+        // DS Table 22: self-clearing command, not a persistent setting.
+        const TX_START: u8 = 1;
+        self.control_command(register::CONTROL0, CONTROL0_SETTINGS, TX_START)
+            .await
+    }
+
     /// Request TX FIFO flush without asserting TX_START (DS Table 22).
     pub async fn flush_tx(&mut self) -> Result<(), B::Error> {
-        // DS Table 22: INT_MASK, HOST_CUR and AUTO_PRE survive TX_FLUSH.
-        const SETTINGS: u8 = 0b0010_1110;
         const TX_FLUSH: u8 = 1 << 6;
-        self.control_command(register::CONTROL0, SETTINGS, TX_FLUSH)
+        self.control_command(register::CONTROL0, CONTROL0_SETTINGS, TX_FLUSH)
             .await
     }
 
     /// Request RX FIFO flush (DS Table 23). Quiesce reception first to avoid discarding live traffic.
     pub async fn flush_rx(&mut self) -> Result<(), B::Error> {
-        // DS Table 23: keep SOP filters and BIST_MODE2.
-        const SETTINGS: u8 = 0b0111_0011;
         const RX_FLUSH: u8 = 1 << 2;
-        self.control_command(register::CONTROL1, SETTINGS, RX_FLUSH)
+        self.control_command(register::CONTROL1, CONTROL1_SETTINGS, RX_FLUSH)
             .await
     }
 

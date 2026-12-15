@@ -18,6 +18,10 @@ use fusb302_pd::{
 
 #[path = "transport/adapter.rs"]
 mod adapter;
+#[path = "transport/bist.rs"]
+mod bist;
+#[path = "transport/cable.rs"]
+mod cable;
 
 #[derive(Clone, Copy)]
 enum Step {

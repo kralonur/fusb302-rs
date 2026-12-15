@@ -67,5 +67,10 @@ the peer acknowledged it. For conditional submission, implement
 TXON, then use `submit_if()`. The application must bound this interval.
 Arbitration and recovery belong to the caller.
 
+For compliance testing, `start_bist_carrier()` pulses TX_START, preserving
+CONTROL0 settings (DS Table 22). It does not set BIST_MODE2, check for a
+request, time the carrier or stop it. Use the supervised sink adapter in
+`fusb302-pd` unless you implement those steps and an independent cutoff.
+
 Treat configuration and FIFO state as unknown after failed or cancelled
 operations. Dropping a future does not undo a write or turn off VCONN.
