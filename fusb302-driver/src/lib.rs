@@ -4,7 +4,13 @@
 
 use embedded_hal_async::i2c::I2c;
 
+pub mod cc;
+pub mod control;
+mod device;
 pub mod register;
+pub mod tx;
+
+pub use device::{InterruptMasks, Power, Reset};
 
 /// Seven-bit I²C addresses without the R/W bit (DS Table 15).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -96,6 +102,11 @@ impl<B> Fusb302<B> {
 }
 
 impl<B: I2c> Fusb302<B> {
+    // DS Figure 14: single register write. Never retry a possibly executed command.
+    async fn write(&mut self, register: u8, value: u8) -> Result<(), B::Error> {
+        self.bus.write(self.address as u8, &[register, value]).await
+    }
+
     // DS Figure 15: register pointer write, repeated START, sequential read.
     async fn read<const N: usize>(&mut self, start: u8) -> Result<[u8; N], B::Error> {
         let mut bytes = [0; N];

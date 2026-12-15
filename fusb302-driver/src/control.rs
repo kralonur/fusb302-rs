@@ -1,0 +1,211 @@
+//! Complete CONTROL register settings (FUSB302B/D Rev. 5, Tables 22–25).
+//! Defaults match power-on reset. Each setter replaces all settings in one
+//! register. One-shot commands preserve only that register's persistent fields.
+
+use crate::{Fusb302, cc::RouteError, register};
+use embedded_hal_async::i2c::I2c;
+
+/// HOST_CUR advertisement when a pull-up is enabled in SWITCHES0 (DS Table 22).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum HostCurrent {
+    Off = 0,
+    UsbDefault = 1,
+    A1_5 = 2,
+    A3 = 3,
+}
+
+/// CONTROL0 (DS Table 22). TX_START and TX_FLUSH are not settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Control0 {
+    pub host_current: HostCurrent,
+    /// Mask all interrupts to the host, regardless of individual masks.
+    pub interrupt_mask: bool,
+    /// Start the preamble automatically after receiving a valid packet.
+    pub auto_preamble: bool,
+}
+
+impl Default for Control0 {
+    fn default() -> Self {
+        Self {
+            host_current: HostCurrent::UsbDefault,
+            interrupt_mask: true,
+            auto_preamble: false,
+        }
+    }
+}
+
+impl Control0 {
+    pub const fn bits(self) -> u8 {
+        ((self.interrupt_mask as u8) << 5)
+            | ((self.host_current as u8) << 2)
+            | ((self.auto_preamble as u8) << 1)
+    }
+}
+
+/// CONTROL1 (DS Table 23). Filters enable additional packet types beyond SOP.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Control1 {
+    pub sop_prime: bool,
+    pub sop_double_prime: bool,
+    pub sop_prime_debug: bool,
+    pub sop_double_prime_debug: bool,
+    /// Transmit the BIST Mode 2 alternating pattern.
+    pub bist_mode2: bool,
+}
+
+impl Control1 {
+    pub const fn bits(self) -> u8 {
+        ((self.sop_double_prime_debug as u8) << 6)
+            | ((self.sop_prime_debug as u8) << 5)
+            | ((self.bist_mode2 as u8) << 4)
+            | ((self.sop_double_prime as u8) << 1)
+            | self.sop_prime as u8
+    }
+}
+
+/// MODE must be nonzero even when toggling is disabled (DS Table 24).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ToggleMode {
+    #[default]
+    DualRole = 1,
+    Sink = 2,
+    Source = 3,
+}
+
+/// TOG_SAVE_PWR delay between toggle cycles (DS Tables 16, 24).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ToggleDelay {
+    #[default]
+    None = 0,
+    Ms40 = 1,
+    Ms80 = 2,
+    Ms160 = 3,
+}
+
+/// CONTROL2 (DS Table 24).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Control2 {
+    /// Enable autonomous polling in the selected mode.
+    pub toggle: bool,
+    pub mode: ToggleMode,
+    pub delay: ToggleDelay,
+    /// Stop on Rd but not Ra.
+    pub rd_only: bool,
+    /// Enable wake detection when powered appropriately (DS Table 27).
+    pub wake: bool,
+}
+
+impl Control2 {
+    pub const fn bits(self) -> u8 {
+        ((self.delay as u8) << 6)
+            | ((self.rd_only as u8) << 5)
+            | ((self.wake as u8) << 3)
+            | ((self.mode as u8) << 1)
+            | self.toggle as u8
+    }
+}
+
+/// N_RETRIES counts retransmissions, excluding the initial attempt (DS Table 25).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Retries {
+    Zero = 0,
+    One = 1,
+    Two = 2,
+    #[default]
+    Three = 3,
+}
+
+/// CONTROL3 (DS Table 25). Automatic retries and resets default to disabled.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Control3 {
+    /// Retry if no GoodCRC arrives.
+    pub auto_retry: bool,
+    pub retries: Retries,
+    /// Send Soft_Reset if retries fail.
+    pub auto_soft_reset: bool,
+    /// Send a Hard Reset if Soft_Reset fails.
+    pub auto_hard_reset: bool,
+    /// Clear RX immediately after sending GoodCRC.
+    pub bist_tmode: bool,
+}
+
+impl Control3 {
+    pub const fn bits(self) -> u8 {
+        ((self.bist_tmode as u8) << 5)
+            | ((self.auto_hard_reset as u8) << 4)
+            | ((self.auto_soft_reset as u8) << 3)
+            | ((self.retries as u8) << 1)
+            | self.auto_retry as u8
+    }
+}
+
+impl<B: I2c> Fusb302<B> {
+    /// Replace CONTROL0 without starting transmission or flushing TX.
+    pub async fn set_control0(&mut self, settings: Control0) -> Result<(), B::Error> {
+        self.write(register::CONTROL0, settings.bits()).await
+    }
+
+    /// Replace CONTROL1 without flushing RX.
+    pub async fn set_control1(&mut self, settings: Control1) -> Result<(), B::Error> {
+        self.write(register::CONTROL1, settings.bits()).await
+    }
+
+    /// Replace CONTROL2, including the toggle enable bit.
+    /// Stop an existing toggle before restarting. Before enabling, configure
+    /// pull-up current and masks, then consume stale events (DS Table 4).
+    pub async fn set_control2(&mut self, settings: Control2) -> Result<(), RouteError<B::Error>> {
+        if settings.toggle {
+            self.check_toggle_route().await?;
+        }
+        self.write(register::CONTROL2, settings.bits())
+            .await
+            .map_err(RouteError::Bus)
+    }
+
+    /// Replace CONTROL3 without issuing SEND_HARD_RESET.
+    pub async fn set_control3(&mut self, settings: Control3) -> Result<(), B::Error> {
+        self.write(register::CONTROL3, settings.bits()).await
+    }
+
+    // Keep only R/W fields. Never echo reserved or self-clearing bits.
+    async fn control_command(
+        &mut self,
+        reg: u8,
+        settings: u8,
+        command: u8,
+    ) -> Result<(), B::Error> {
+        let [current] = self.read::<1>(reg).await?;
+        self.write(reg, (current & settings) | command).await
+    }
+
+    /// Request TX FIFO flush without asserting TX_START (DS Table 22).
+    pub async fn flush_tx(&mut self) -> Result<(), B::Error> {
+        // DS Table 22: INT_MASK, HOST_CUR and AUTO_PRE survive TX_FLUSH.
+        const SETTINGS: u8 = 0b0010_1110;
+        const TX_FLUSH: u8 = 1 << 6;
+        self.control_command(register::CONTROL0, SETTINGS, TX_FLUSH)
+            .await
+    }
+
+    /// Request RX FIFO flush (DS Table 23). Quiesce reception first to avoid discarding live traffic.
+    pub async fn flush_rx(&mut self) -> Result<(), B::Error> {
+        // DS Table 23: keep SOP filters and BIST_MODE2.
+        const SETTINGS: u8 = 0b0111_0011;
+        const RX_FLUSH: u8 = 1 << 2;
+        self.control_command(register::CONTROL1, SETTINGS, RX_FLUSH)
+            .await
+    }
+
+    /// Request a Hard Reset on the wire; does not wait for I_HARDSENT (DS Tables 25, 35).
+    pub async fn send_hard_reset(&mut self) -> Result<(), B::Error> {
+        // DS Table 25: BIST, automatic resets and retries are persistent.
+        const SETTINGS: u8 = 0b0011_1111;
+        const SEND_HARD_RESET: u8 = 1 << 6;
+        self.control_command(register::CONTROL3, SETTINGS, SEND_HARD_RESET)
+            .await
+    }
+}

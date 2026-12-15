@@ -2,8 +2,21 @@
 //! Burst start addresses below follow DS Table 16 and Figure 15.
 
 pub(crate) const DEVICE_ID: u8 = 0x01;
+pub(crate) const SWITCHES0: u8 = 0x02;
+pub(crate) const SWITCHES1: u8 = 0x03;
+pub(crate) const MEASURE: u8 = 0x04;
+pub(crate) const SLICE: u8 = 0x05;
 pub(crate) const CONTROL0: u8 = 0x06;
+pub(crate) const CONTROL1: u8 = 0x07;
+pub(crate) const CONTROL2: u8 = 0x08;
+pub(crate) const CONTROL3: u8 = 0x09;
+pub(crate) const MASK: u8 = 0x0a;
+pub(crate) const POWER: u8 = 0x0b;
+pub(crate) const RESET: u8 = 0x0c;
+pub(crate) const OCPREG: u8 = 0x0d;
 pub(crate) const MASKA: u8 = 0x0e;
+pub(crate) const MASKB: u8 = 0x0f;
+pub(crate) const STATUS1A: u8 = 0x3d;
 pub(crate) const INTERRUPTA: u8 = 0x3e;
 pub(crate) const STATUS0: u8 = 0x40;
 /// DS Table 40: reads advance the FIFO, not the register address.

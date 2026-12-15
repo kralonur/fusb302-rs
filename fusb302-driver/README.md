@@ -19,5 +19,50 @@ async fn inspect<B: I2c>(bus: &mut B) -> Result<Snapshot, B::Error> {
 - `read_fifo()` consumes bytes (DS Table 40). Use the leading token to
   identify each packet, not the last-packet flags in STATUS1 (DS Tables 38, 42).
 
-This version does not configure the port. A raw BC_LVL reading does not
-establish attachment or permission to draw current (DS Table 37).
+## Manual measurement
+
+With autonomous toggle, TX and VCONN disabled, configure terminations for
+your role, enable measurement power, select an input, then allow the analog
+path to settle. The driver does not assume a board-specific settling time.
+
+```rust
+use embedded_hal_async::{delay::DelayNs, i2c::I2c};
+use fusb302_driver::{Fusb302, cc::{Cc, Dac, Measurement, RouteError}};
+
+// The caller has already configured terminations and Power::Measure.
+async fn sample<B: I2c>(
+    chip: &mut Fusb302<B>, delay: &mut impl DelayNs, settle_us: u32, threshold: Dac,
+) -> Result<Measurement, RouteError<B::Error>> {
+    chip.select_cc(Cc::Cc1, threshold).await?;
+    delay.delay_us(settle_us).await;
+    chip.measurement().await
+}
+```
+
+- A quiet BC_LVL sample does not establish attachment or permission to draw
+  current (DS Table 37). `toggle_status()` reports the hardware's orientation
+  result (DS Table 34), not a complete Type-C state machine.
+- `select_vbus()` disconnects CC measurement first. COMP compares against
+  the selected threshold, not a calibrated voltage. DS Table 20 specifies
+  420 mV per VBUS step; DS Table 8 still limits normal operation to 21 V.
+- `enable_vconn()` requires independent authorization. It sets the trip
+  threshold before routing the opposite pin, but cannot establish that a
+  cable is present, the rail is valid or another port is not driving it.
+  Monitor OCP and temperature faults (DS Tables 10, 29, 35, 38).
+  `disable_vconn()` leaves the previously powered pin open.
+
+## Configuration and transmission
+
+CONTROL0–3 setters replace whole registers. Flushing FIFOs and sending
+Hard Reset are separate commands (DS Tables 22–25). Local device and PD
+logic resets use RESET (DS Table 28). No write targets CONTROL4: DS Tables
+16 and 32 disagree on its address.
+
+`set_transmitter()` selects one CC pin and optionally enables automatic
+GoodCRC. Its revision field stays at 01 (DS Table 19; USB PD R3.2 V1.2
+§6.1.3). `tx::Packet` encodes a message without its CRC; `submit_tx()`
+starts transmission in one I²C write. A successful write does **not** mean
+the peer acknowledged it. Arbitration and recovery belong to the caller.
+
+Treat configuration and FIFO state as unknown after failed or cancelled
+operations. Dropping a future does not undo a write or turn off VCONN.

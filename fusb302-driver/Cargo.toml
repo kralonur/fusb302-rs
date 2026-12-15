@@ -9,3 +9,4 @@ categories = ["embedded", "hardware-support", "no-std"]
 
 [dependencies]
 embedded-hal-async.workspace = true
+thiserror = { workspace = true, default-features = false }
