@@ -2,7 +2,7 @@
 //! Neither encoding nor submission performs protocol or channel arbitration.
 
 use crate::{
-    Fusb302,
+    Fusb302, Status,
     cc::{Cc, RouteError},
     register,
 };
@@ -126,6 +126,42 @@ impl Packet {
     /// FIFOS register (0x43) and final TXON, excluding the I²C device address.
     pub fn as_bytes(&self) -> &[u8] {
         &self.bytes[..self.len as usize]
+    }
+}
+
+/// Exclusive sample-and-submit operation for time-sensitive arbitration.
+/// There is deliberately no blanket implementation for shared async buses.
+pub trait GatedBus: I2c {
+    /// Hold one bus lease. Read STATUS0 and STATUS1 starting at `status_register`
+    /// (DS Figure 15, Tables 37–38), call `allow` once and, only if true, write
+    /// `bytes` in one transaction before releasing the lease. Return whether
+    /// the write was performed. The implementation must bound scheduling and
+    /// bus delay between sampling and TXON (DS Table 41).
+    fn gated_write(
+        &mut self,
+        address: u8,
+        status_register: u8,
+        allow: impl FnOnce(Status) -> bool,
+        bytes: &[u8],
+    ) -> impl Future<Output = Result<bool, Self::Error>>;
+}
+
+impl<B: GatedBus> Fusb302<B> {
+    /// Like [`Self::submit_tx`], but never enqueue a packet if the live
+    /// status check refuses. An I²C error does not establish whether TX began.
+    pub async fn submit_if(
+        &mut self,
+        packet: &Packet,
+        allow: impl FnOnce(Status) -> bool,
+    ) -> Result<bool, B::Error> {
+        self.bus
+            .gated_write(
+                self.address as u8,
+                register::STATUS0,
+                allow,
+                packet.as_bytes(),
+            )
+            .await
     }
 }
 

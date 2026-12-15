@@ -2,7 +2,7 @@
 name = "fusb302-pd"
 version = "0.1.0"
 edition = "2024"
-description = "Checked USB Power Delivery receive framing for the FUSB302B."
+description = "Checked USB Power Delivery framing and sink transport for the FUSB302B."
 license = "MIT OR Apache-2.0"
 publish = false
 categories = ["embedded", "hardware-support", "no-std"]

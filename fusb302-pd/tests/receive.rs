@@ -6,7 +6,7 @@ use core::{
 };
 use embedded_hal_async::i2c::{ErrorType, I2c, Operation};
 use fusb302_driver::{Address, Fusb302};
-use fusb302_pd::{FrameError, MAX_FRAME_BYTES, ReadError, Sop, decode, read_frame};
+use fusb302_pd::{ExtendedKind, FrameError, MAX_FRAME_BYTES, ReadError, Sop, decode, read_frame};
 
 // Ordered register reads with exact reply lengths. All complete in one poll.
 struct Bus(&'static [(u8, &'static [u8])]);
@@ -80,6 +80,7 @@ fn consecutive_packets_use_their_own_token_and_exact_tail() {
         .unwrap();
     assert_eq!(first.sop(), Sop::Partner);
     assert_eq!(first.data(), &[1, 2, 3, 4]);
+    assert_eq!(first.extended(), None);
     let second = ready(read_frame(&mut device, &mut buffer))
         .unwrap()
         .unwrap();
@@ -90,9 +91,13 @@ fn consecutive_packets_use_their_own_token_and_exact_tail() {
 }
 
 #[test]
-fn unsupported_length_stops_at_prefix_and_corruption_never_yields_a_frame() {
+fn unsupported_length_stops_at_extended_header_and_corruption_never_yields_a_frame() {
     // PD Table 6.3: extended packets cannot be sized by ordinary NDO alone.
-    let bus = Bus(&[(0x40, &[0, 0]), (0x43, &[0xe0, 0x81, 0x90])]);
+    let bus = Bus(&[
+        (0x40, &[0, 0]),
+        (0x43, &[0xe0, 0x81, 0x90]),
+        (0x43, &[27, 0]),
+    ]);
     let mut device = Fusb302::new(bus, Address::B11);
     assert!(matches!(
         ready(read_frame(&mut device, &mut [0; MAX_FRAME_BYTES])),
@@ -104,4 +109,128 @@ fn unsupported_length_stops_at_prefix_and_corruption_never_yields_a_frame() {
     let bytes = [0xdf, 0xc1, 0x00, 0xf1, 0xf4, 0x38, 0x93, 0xe0];
     assert_eq!(decode(&bytes[..6]), Err(FrameError::Truncated));
     assert_eq!(decode(&bytes), Err(FrameError::Crc));
+}
+
+#[test]
+fn extended_reads_stop_at_each_crc() {
+    // PD Figure 6.1: final chunk of 29 bytes, request for chunk 1.
+    // Then unchunked with reserved NDO and bit 9 set (Tables 6.3, 6.48).
+    // CRCs computed independently using Python zlib.crc32.
+    let bus = Bus(&[
+        (0x40, &[0, 0]),
+        (0x43, &[0xe0, 0x81, 0xa0]),
+        (0x43, &[29, 0x88]),
+        (0x43, &[1, 2, 3, 0, 0, 0, 0xe1, 0x27, 0x87, 0xf1]),
+        (0x40, &[0, 0]),
+        (0x43, &[0xe0, 0x81, 0x90]),
+        (0x43, &[0, 0x8c]),
+        (0x43, &[0, 0, 0x2a, 0xa3, 0x07, 0x5d]),
+        (0x40, &[0, 0]),
+        (0x43, &[0xe0, 0x81, 0xf0]),
+        (0x43, &[3, 2]),
+        (0x43, &[1, 2, 3, 0x75, 0xcc, 0xcb, 0xe1]),
+    ]);
+    let mut device = Fusb302::new(bus, Address::B11);
+    let mut buffer = [0; MAX_FRAME_BYTES];
+    let frame = ready(read_frame(&mut device, &mut buffer))
+        .unwrap()
+        .unwrap();
+    assert_eq!(frame.data(), &[29, 0x88, 1, 2, 3, 0, 0, 0]);
+    let last = frame.extended().unwrap();
+    assert_eq!(last.kind, ExtendedKind::Chunk(1));
+    assert_eq!(last.data_size, 29);
+    assert_eq!(last.payload, &[1, 2, 3]);
+    let frame = ready(read_frame(&mut device, &mut buffer))
+        .unwrap()
+        .unwrap();
+    let request = frame.extended().unwrap();
+    assert_eq!(request.kind, ExtendedKind::Request(1));
+    assert_eq!(request.data_size, 0);
+    assert!(request.payload.is_empty());
+    let frame = ready(read_frame(&mut device, &mut buffer))
+        .unwrap()
+        .unwrap();
+    let short = frame.extended().unwrap();
+    assert_eq!(short.kind, ExtendedKind::Unchunked);
+    assert_eq!(short.payload, &[1, 2, 3]);
+    assert!(device.into_inner().0.is_empty());
+}
+
+#[test]
+fn full_packets_preserve_boundaries_and_check_every_byte() {
+    for (header, crc, kind, size) in [
+        (
+            [0xf0, 29, 0x80],
+            [0x22, 0x83, 0xb8, 0x49],
+            ExtendedKind::Chunk(0),
+            29,
+        ),
+        (
+            [0xf0, 4, 0xc9],
+            [0xd9, 0x21, 0x50, 0x50],
+            ExtendedKind::Chunk(9),
+            260,
+        ),
+        (
+            [0x80, 26, 0],
+            [0x83, 0x8f, 0x1e, 0xf5],
+            ExtendedKind::Unchunked,
+            26,
+        ),
+    ] {
+        let mut bytes = [0; MAX_FRAME_BYTES + 1];
+        bytes[..2].copy_from_slice(&[0xe0, 0x81]);
+        bytes[2..5].copy_from_slice(&header);
+        bytes[31..35].copy_from_slice(&crc);
+        bytes[35] = 0xe0;
+        for len in 0..MAX_FRAME_BYTES {
+            assert_eq!(decode(&bytes[..len]), Err(FrameError::Truncated));
+        }
+        let (frame, len) = decode(&bytes).unwrap();
+        assert_eq!(len, MAX_FRAME_BYTES);
+        let view = frame.extended().unwrap();
+        assert_eq!((view.kind, view.data_size), (kind, size));
+        assert_eq!(view.payload, &[0; 26]);
+        bytes[30] ^= 1;
+        assert_eq!(decode(&bytes), Err(FrameError::Crc));
+    }
+    // Even padding is protected by CRC.
+    assert_eq!(
+        decode(&[0xe0, 0x81, 0x90, 0, 0x8c, 0, 1, 0x2a, 0xa3, 7, 0x5d]),
+        Err(FrameError::Crc)
+    );
+}
+
+#[test]
+fn malformed_headers_fail_before_tail_read() {
+    for [lo, hi] in [
+        [0, 0],
+        [1, 4],
+        [1, 8],
+        [0, 0x80],
+        [26, 0x88],
+        [5, 0x81],
+        [1, 0x84],
+        [0, 0xd4],
+    ] {
+        assert_eq!(
+            decode(&[0xe0, 0x81, 0x90, lo, hi]),
+            Err(FrameError::InvalidExtended)
+        );
+    }
+    for [ndo, lo, hi] in [[0x80, 1, 0x80], [0x90, 29, 0x88], [0xa0, 0, 0x8c]] {
+        assert_eq!(
+            decode(&[0xe0, 0x81, ndo, lo, hi]),
+            Err(FrameError::InvalidLength)
+        );
+    }
+    for rev in [0x01, 0x41] {
+        assert_eq!(
+            decode(&[0xe0, rev, 0x80]),
+            Err(FrameError::ExtendedRevision)
+        );
+    }
+    for hi in [0x10, 0x80] {
+        assert_eq!(decode(&[0xe0, 0xc1, hi]), Err(FrameError::ReservedRevision));
+    }
 }

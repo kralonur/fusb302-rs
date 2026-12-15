@@ -143,6 +143,9 @@ impl Control3 {
     }
 }
 
+// DS Table 25: BIST, automatic resets and retries are persistent.
+const CONTROL3_SETTINGS: u8 = 0b0011_1111;
+
 impl<B: I2c> Fusb302<B> {
     /// Replace CONTROL0 without starting transmission or flushing TX.
     pub async fn set_control0(&mut self, settings: Control0) -> Result<(), B::Error> {
@@ -169,6 +172,13 @@ impl<B: I2c> Fusb302<B> {
     /// Replace CONTROL3 without issuing SEND_HARD_RESET.
     pub async fn set_control3(&mut self, settings: Control3) -> Result<(), B::Error> {
         self.write(register::CONTROL3, settings.bits()).await
+    }
+
+    /// Check all persistent CONTROL3 fields, ignoring the command and
+    /// reserved bits (DS Table 25).
+    pub async fn control3_matches(&mut self, settings: Control3) -> Result<bool, B::Error> {
+        let [actual] = self.read(register::CONTROL3).await?;
+        Ok(actual & CONTROL3_SETTINGS == settings.bits())
     }
 
     // Keep only R/W fields. Never echo reserved or self-clearing bits.
@@ -202,10 +212,8 @@ impl<B: I2c> Fusb302<B> {
 
     /// Request a Hard Reset on the wire; does not wait for I_HARDSENT (DS Tables 25, 35).
     pub async fn send_hard_reset(&mut self) -> Result<(), B::Error> {
-        // DS Table 25: BIST, automatic resets and retries are persistent.
-        const SETTINGS: u8 = 0b0011_1111;
         const SEND_HARD_RESET: u8 = 1 << 6;
-        self.control_command(register::CONTROL3, SETTINGS, SEND_HARD_RESET)
+        self.control_command(register::CONTROL3, CONTROL3_SETTINGS, SEND_HARD_RESET)
             .await
     }
 }

@@ -62,7 +62,10 @@ logic resets use RESET (DS Table 28). No write targets CONTROL4: DS Tables
 GoodCRC. Its revision field stays at 01 (DS Table 19; USB PD R3.2 V1.2
 §6.1.3). `tx::Packet` encodes a message without its CRC; `submit_tx()`
 starts transmission in one I²C write. A successful write does **not** mean
-the peer acknowledged it. Arbitration and recovery belong to the caller.
+the peer acknowledged it. For conditional submission, implement
+`tx::GatedBus` to keep one bus lease from the final status sample through
+TXON, then use `submit_if()`. The application must bound this interval.
+Arbitration and recovery belong to the caller.
 
 Treat configuration and FIFO state as unknown after failed or cancelled
 operations. Dropping a future does not undo a write or turn off VCONN.

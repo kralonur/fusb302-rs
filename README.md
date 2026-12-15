@@ -6,12 +6,12 @@ an allocator, a specific executor or a board support package.
 | Crate | Current scope |
 | --- | --- |
 | [fusb302-driver](fusb302-driver/) | Async configuration, CC/VBUS comparators, VCONN, interrupt handling and RX/TX FIFOs |
-| [fusb302-pd](fusb302-pd/) | CRC-checked ordinary USB PD packets from captures or a configured receiver |
+| [fusb302-pd](fusb302-pd/) | CRC-checked framing, bounded extended packets and gated sink transport |
 
-The hardware driver can submit packets. The PD adapter is still receive-only:
-it does not arbitrate the channel, match acknowledgments, handle extended
-messages or implement recovery. Power-path limits, role authorization and
-negotiation belong to the application or its PD stack.
+The PD transport handles one packet at a time, including individual extended
+chunks. The application supplies an exclusive I²C transmit gate. MessageID
+allocation, chunk reassembly, contract negotiation, power-path limits and
+role authorization belong to the application or its PD stack.
 
 Source comments cite **DS** for [onsemi FUSB302B/D, Rev. 5 (August 2021)](https://www.onsemi.com/download/data-sheet/pdf/fusb302b-d.pdf)
 and **PD** for USB Power Delivery R3.2 V1.2 (August 2026). DS Tables 7–8
