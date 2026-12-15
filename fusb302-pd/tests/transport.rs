@@ -16,6 +16,9 @@ use fusb302_pd::{
     transport::{Error, Start, Transport, Tx, recover},
 };
 
+#[path = "transport/adapter.rs"]
+mod adapter;
+
 #[derive(Clone, Copy)]
 enum Step {
     Read(u8, &'static [u8]),

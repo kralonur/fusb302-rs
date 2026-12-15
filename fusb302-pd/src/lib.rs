@@ -10,6 +10,7 @@ use thiserror::Error;
 
 pub mod arbitration;
 mod extended;
+pub mod sniffer;
 pub mod transport;
 pub use extended::{Extended, ExtendedKind};
 

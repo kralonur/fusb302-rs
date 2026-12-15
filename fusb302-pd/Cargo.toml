@@ -12,3 +12,4 @@ crc.workspace = true
 embedded-hal-async.workspace = true
 fusb302-driver.workspace = true
 thiserror = { workspace = true, default-features = false }
+usbpd-traits.workspace = true

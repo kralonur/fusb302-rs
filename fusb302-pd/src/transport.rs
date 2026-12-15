@@ -1,6 +1,9 @@
 //! One owner, one outstanding sink transmission. Policy supplies MessageIDs,
 //! AMS classification and a monotonic millisecond clock. No software retries.
 
+mod adapter;
+pub use adapter::{Platform, Sink};
+
 use crate::{
     Frame, FrameError, MAX_FRAME_BYTES, ReadError, Sop, arbitration::Access, is_good_crc,
     read_nonempty, validate_message,
@@ -159,7 +162,7 @@ fn fault(status: Status) -> bool {
 impl<B: I2c> Transport<B> {
     // DS Tables 35–39: read-clear IRQs can coalesce. Reset/fault/collision
     // outrank successful delivery; never treat I_CRC_CHK as CRC proof.
-    async fn events(&mut self, pending: Option<&Pending>) -> Result<Interrupts, Error<B::Error>> {
+    async fn read_irq(&mut self) -> Result<Interrupts, Error<B::Error>> {
         let irq = self.device.take_interrupts().await.map_err(Error::Bus)?;
         self.flags[0] |= irq.a;
         self.flags[1] |= irq.b;
@@ -176,6 +179,11 @@ impl<B: I2c> Transport<B> {
         if irq.main & interrupt::I_COLLISION != 0 {
             return Err(Error::Collision);
         }
+        Ok(irq)
+    }
+
+    async fn events(&mut self, pending: Option<&Pending>) -> Result<Interrupts, Error<B::Error>> {
+        let irq = self.read_irq().await?;
         let tx_flags = interrupta::I_TXSENT | interrupta::I_RETRYFAIL;
         if irq.a & (interrupta::I_HARDSENT | interrupta::I_SOFTFAIL) != 0
             || (pending.is_none() && irq.a & tx_flags != 0)
