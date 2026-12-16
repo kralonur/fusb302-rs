@@ -7,8 +7,8 @@ use core::{
 use embedded_hal_async::i2c::{ErrorType, I2c, Operation};
 use fusb302_driver::{
     Address, Fusb302, Power, PowerBlocks, Reset,
-    cc::{Cc, Dac, Measurement, OverCurrent, RouteError, ToggleStatus},
-    control::{Control2, Control3, Control4, Retries},
+    cc::{Cc, Dac, Measurement, OverCurrent, RouteError, Termination, ToggleStatus},
+    control::{Control0, Control2, Control3, Control4, Retries},
     register::{Readable, status0a, status1a},
     tx::{DataRole, GoodCrcRevision, Packet, PowerRole, Sop, Transmitter},
 };
@@ -127,6 +127,60 @@ fn vconn_preserves_the_active_rd_and_blocks_toggle_or_rerouting() {
         chip.disable_vconn().await.unwrap();
         // DS Tables 18, 29: 300 mA nominal trip, CC1 powered then open.
         assert_eq!(bus.writes, [[0x0d, 0x0a], [2, 0x1a], [2, 0x0a]]);
+    });
+}
+
+#[test]
+fn live_vconn_stays_isolated_through_pull_changes_and_vbus_measurement() {
+    use Termination::{Open, Rd, Rp};
+
+    run(async {
+        // DS Table 18: active CC measured, opposite pin supplying VCONN.
+        for (active, powered, rd, rp, no_mux) in [
+            (Cc::Cc1, Cc::Cc2, 0x25, 0x64, 0x21),
+            (Cc::Cc2, Cc::Cc1, 0x1a, 0x98, 0x12),
+        ] {
+            let mut bus = Bus::new();
+            bus.regs[2] = rd;
+            let mut chip = Fusb302::new(&mut bus, Address::B);
+            let cc = Dac::new(0x31).unwrap();
+            assert!(matches!(
+                chip.select_cc(powered, cc).await,
+                Err(RouteError::WrongPin)
+            ));
+            for pull in [Rd, Rp] {
+                assert!(matches!(
+                    chip.set_terminations(pull, pull).await,
+                    Err(RouteError::WrongPin)
+                ));
+            }
+            for pull in [Rp, Rd] {
+                let (a, b) = if active == Cc::Cc1 {
+                    (pull, Open)
+                } else {
+                    (Open, pull)
+                };
+                chip.set_terminations(a, b).await.unwrap();
+            }
+            chip.select_cc(active, cc).await.unwrap();
+            chip.select_vbus(Dac::new(11).unwrap()).await.unwrap();
+            chip.select_cc(active, cc).await.unwrap();
+            chip.disconnect_measurement().await.unwrap();
+            // No write on rejection or redundant SWITCHES0 write for MDAC alone.
+            assert_eq!(
+                bus.writes,
+                [
+                    [2, rp],
+                    [2, rd],
+                    [4, 0x31],
+                    [2, no_mux],
+                    [4, 0x4b],
+                    [4, 0x31],
+                    [2, rd],
+                    [2, no_mux],
+                ]
+            );
+        }
     });
 }
 
@@ -269,6 +323,27 @@ fn automatic_preamble_prevents_enabling_hardware_goodcrc() {
             Err(RouteError::AutoPreamble)
         ));
         assert!(bus.writes.is_empty());
+    });
+}
+
+#[test]
+fn hardware_goodcrc_prevents_enabling_automatic_preamble() {
+    run(async {
+        let mut bus = Bus::new();
+        bus.regs[3] = 0x25; // DS Table 19: AUTO_CRC enabled on CC1.
+        let mut chip = Fusb302::new(&mut bus, Address::B);
+        let preamble = Control0 {
+            auto_preamble: true,
+            ..Default::default()
+        };
+        assert!(matches!(
+            chip.set_control0(preamble).await,
+            Err(RouteError::AutoPreamble)
+        ));
+        chip.set_control0(Control0::default()).await.unwrap();
+        chip.set_transmitter(Transmitter::Off).await.unwrap();
+        chip.set_control0(preamble).await.unwrap();
+        assert_eq!(bus.writes, [[6, 0x24], [3, 0x20], [6, 0x26]]);
     });
 }
 

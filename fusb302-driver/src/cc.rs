@@ -140,7 +140,7 @@ pub enum RouteError<E> {
     NotMeasuring,
     #[error("CC measurement, VCONN or TX routing conflicts with the requested pin")]
     WrongPin,
-    #[error("disable automatic preamble before enabling automatic GoodCRC")]
+    #[error("automatic preamble and automatic GoodCRC cannot be enabled together")]
     AutoPreamble,
     #[error("overcurrent or overtemperature reported")]
     Fault,
@@ -190,21 +190,38 @@ impl<B: I2c> Fusb302<B> {
             .map_err(RouteError::Bus)
     }
 
-    async fn idle_route(&mut self) -> Result<[u8; 3], RouteError<B::Error>> {
-        let route = self.manual_route().await?;
-        let [switches, tx, _] = route;
+    // DS Table 18: align each pair with bits 1:0 to compare pins.
+    fn check_vconn_isolation(switches: u8) -> Result<(), RouteError<B::Error>> {
+        let powered = (switches & VCONN) >> 4;
+        let pulls = (switches & PULL_DOWN) | ((switches & PULL_UP) >> 6);
+        let measured = (switches & MEASURE_CC) >> 2;
+        if switches & VCONN == VCONN || powered & (pulls | measured) != 0 {
+            return Err(RouteError::WrongPin);
+        }
+        Ok(())
+    }
+
+    async fn editable_route(&mut self) -> Result<[u8; 2], RouteError<B::Error>> {
+        let [switches, tx, measure] = self.manual_route().await?;
+        if tx & TX_CC != 0 {
+            return Err(RouteError::TransmitterActive);
+        }
+        if switches & VCONN != 0 {
+            Self::check_vconn_isolation(switches)?;
+            self.check_vconn_fault().await?;
+        }
+        Ok([switches, measure])
+    }
+
+    /// DS Table 4: autonomous toggle requires VCONN and MEAS_VBUS off.
+    pub(crate) async fn check_toggle_route(&mut self) -> Result<(), RouteError<B::Error>> {
+        let [switches, tx, measure] = self.manual_route().await?;
         if switches & VCONN != 0 {
             return Err(RouteError::VconnActive);
         }
         if tx & TX_CC != 0 {
             return Err(RouteError::TransmitterActive);
         }
-        Ok(route)
-    }
-
-    /// DS Table 4: autonomous toggle requires VCONN and MEAS_VBUS off.
-    pub(crate) async fn check_toggle_route(&mut self) -> Result<(), RouteError<B::Error>> {
-        let [_, _, measure] = self.idle_route().await?;
         if measure & MEAS_VBUS != 0 {
             return Err(RouteError::VbusSelected);
         }
@@ -238,26 +255,34 @@ impl<B: I2c> Fusb302<B> {
         Ok(())
     }
 
-    /// Replace both terminations, preserving the measurement path (DS Table 18).
+    /// Replace both terminations, preserving measurement and VCONN (DS Table 18).
+    /// A pin supplying VCONN must be passed as [Termination::Open].
     pub async fn set_terminations(
         &mut self,
         cc1: Termination,
         cc2: Termination,
     ) -> Result<(), RouteError<B::Error>> {
-        let selected = self.idle_route().await?[0] & MEASURE_CC;
-        let switches = selected | cc1.bits(Cc::Cc1) | cc2.bits(Cc::Cc2);
+        let [current, _] = self.editable_route().await?;
+        let switches = (current & (MEASURE_CC | VCONN)) | cc1.bits(Cc::Cc1) | cc2.bits(Cc::Cc2);
+        Self::check_vconn_isolation(switches)?;
         self.write_checked(register::SWITCHES0, switches, u8::MAX)
             .await
+    }
+
+    // Leave MEASURE unchanged until both CC paths are disconnected (DS Table 20).
+    async fn disconnect_cc(&mut self) -> Result<u8, RouteError<B::Error>> {
+        let [switches, measure] = self.editable_route().await?;
+        if switches & MEASURE_CC != 0 {
+            self.write_checked(register::SWITCHES0, switches & !MEASURE_CC, u8::MAX)
+                .await?;
+        }
+        Ok(measure)
     }
 
     /// Release the measurement mux without changing terminations or the
     /// DAC threshold (DS Tables 18, 20). Does not power down the chip.
     pub async fn disconnect_measurement(&mut self) -> Result<(), RouteError<B::Error>> {
-        let [switches, _, measure] = self.idle_route().await?;
-        if switches & MEASURE_CC != 0 {
-            self.write_checked(register::SWITCHES0, switches & !MEASURE_CC, u8::MAX)
-                .await?;
-        }
+        let measure = self.disconnect_cc().await?;
         if measure & MEAS_VBUS != 0 {
             self.write_checked(
                 register::MEASURE,
@@ -269,22 +294,25 @@ impl<B: I2c> Fusb302<B> {
         Ok(())
     }
 
-    /// Select one CC pin, preserving terminations. Clear MEAS_VBUS before
+    /// Select a CC pin not supplying VCONN. Clear MEAS_VBUS before
     /// connecting the CC path (DS Tables 18, 20). Wait for settling before sampling.
     pub async fn select_cc(&mut self, pin: Cc, threshold: Dac) -> Result<(), RouteError<B::Error>> {
-        let pulls = self.idle_route().await?[0] & (PULL_DOWN | PULL_UP);
+        let [current, _] = self.editable_route().await?;
+        let switches = (current & !MEASURE_CC) | ((pin as u8) << 2);
+        Self::check_vconn_isolation(switches)?;
         self.write_checked(register::MEASURE, threshold.0, MEASURE_MASK)
             .await?;
-        self.write_checked(register::SWITCHES0, pulls | ((pin as u8) << 2), u8::MAX)
-            .await
+        if switches != current {
+            self.write_checked(register::SWITCHES0, switches, u8::MAX)
+                .await?;
+        }
+        Ok(())
     }
 
     /// Disconnect CC measurement **before** enabling MEAS_VBUS (DS Table 20).
     /// This interrupts CC reception. Do not use during a live exchange.
     pub async fn select_vbus(&mut self, threshold: Dac) -> Result<(), RouteError<B::Error>> {
-        let pulls = self.idle_route().await?[0] & (PULL_DOWN | PULL_UP);
-        self.write_checked(register::SWITCHES0, pulls, u8::MAX)
-            .await?;
+        self.disconnect_cc().await?;
         self.write_checked(register::MEASURE, MEAS_VBUS | threshold.0, MEASURE_MASK)
             .await
     }
@@ -345,6 +373,15 @@ impl<B: I2c> Fusb302<B> {
         self.write_checked(register::OCPREG, trip.0, 0x0f).await
     }
 
+    // Do not assert or replay a VCONN switch during a reported fault (DS Table 38).
+    async fn check_vconn_fault(&mut self) -> Result<(), RouteError<B::Error>> {
+        let status = self.status().await.map_err(RouteError::Bus)?;
+        if status.status1 & (status1::OCP | status1::OVRTEMP) != 0 {
+            return Err(RouteError::Fault);
+        }
+        Ok(())
+    }
+
     /// Source VCONN on the pin opposite the selected active CC, removing
     /// pulls only from the powered pin (DS Table 18). The caller must verify
     /// orientation, VCONN ownership, TX routing and board limits beforehand.
@@ -366,10 +403,7 @@ impl<B: I2c> Fusb302<B> {
         {
             return Err(RouteError::WrongPin);
         }
-        let status = self.status().await.map_err(RouteError::Bus)?;
-        if status.status1 & (status1::OCP | status1::OVRTEMP) != 0 {
-            return Err(RouteError::Fault);
-        }
+        self.check_vconn_fault().await?;
         self.write_trip(trip).await?;
         let other = match active {
             Cc::Cc1 => Cc::Cc2,

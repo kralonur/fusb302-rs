@@ -26,6 +26,9 @@ pub(crate) const STATUS1: u8 = 0x41;
 /// DS Table 40: reads advance the FIFO, not the register address.
 pub(crate) const FIFOS: u8 = 0x43;
 
+// DS Table 19: SWITCHES1 automatic GoodCRC response enable.
+pub(crate) const AUTO_CRC: u8 = 1 << 2;
+
 /// Non-destructive single-byte reads (DS Table 16). Excludes write-only
 /// RESET, read-clear interrupts, FIFOS and undefined addresses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

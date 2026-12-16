@@ -205,7 +205,6 @@ impl<B: I2c> Fusb302<B> {
     ) -> Result<(), RouteError<B::Error>> {
         // DS Table 19: SPECREV occupies bits 6:5.
         let revision = (revision as u8) << 5;
-        const AUTO_CRC: u8 = 1 << 2;
         const DATA_ROLE: u8 = 1 << 4;
         const POWER_ROLE: u8 = 1 << 7;
         // SWITCHES1 bit 3 is reserved.
@@ -220,7 +219,7 @@ impl<B: I2c> Fusb302<B> {
                     0
                 };
                 let data = if data == DataRole::Dfp { DATA_ROLE } else { 0 };
-                (Some(pin), AUTO_CRC | power | data)
+                (Some(pin), register::AUTO_CRC | power | data)
             }
         };
         let mut value = revision | roles;
@@ -228,7 +227,7 @@ impl<B: I2c> Fusb302<B> {
             self.check_tx_pin(pin).await?;
             value |= pin as u8;
         }
-        if roles & AUTO_CRC != 0 {
+        if roles & register::AUTO_CRC != 0 {
             // DS p. 11, Table 22: AUTO_PRE would start a preamble
             // instead of letting the controller complete a GoodCRC.
             const AUTO_PRE: u8 = 1 << 1;

@@ -162,8 +162,20 @@ const CONTROL3_SETTINGS: u8 = 0b0011_1111;
 
 impl<B: I2c> Fusb302<B> {
     /// Replace CONTROL0 without starting transmission or flushing TX.
-    pub async fn set_control0(&mut self, settings: Control0) -> Result<(), B::Error> {
-        self.write(register::CONTROL0, settings.bits()).await
+    /// Reject AUTO_PRE while automatic GoodCRC is enabled (DS p. 11).
+    pub async fn set_control0(&mut self, settings: Control0) -> Result<(), RouteError<B::Error>> {
+        if settings.auto_preamble {
+            let [tx] = self
+                .read(register::SWITCHES1)
+                .await
+                .map_err(RouteError::Bus)?;
+            if tx & register::AUTO_CRC != 0 {
+                return Err(RouteError::AutoPreamble);
+            }
+        }
+        self.write(register::CONTROL0, settings.bits())
+            .await
+            .map_err(RouteError::Bus)
     }
 
     /// Replace CONTROL1 without flushing RX.

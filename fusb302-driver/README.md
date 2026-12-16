@@ -47,9 +47,14 @@ protocol features or results of tests on silicon.
 
 ## Manual measurement
 
-With autonomous toggle, TX and VCONN disabled, configure terminations for
+With autonomous toggle and TX routing disabled, configure terminations for
 your role, enable measurement power, select an input, then allow the analog
 path to settle. The driver does not assume a board-specific settling time.
+
+While one pin supplies VCONN, pass `Termination::Open` for that pin to
+`set_terminations()`. You can change the other pin's termination or
+threshold, select VBUS, or disconnect measurement without turning off
+VCONN. Never select the powered pin for measurement.
 
 ```rust
 use embedded_hal_async::{delay::DelayNs, i2c::I2c};
@@ -93,10 +98,11 @@ and [audio setting](https://android.googlesource.com/kernel/msm/+/android-7.1.0_
 It never accesses 0x00, the conflicting address printed in DS Table 32.
 
 `set_transmitter()` selects one CC pin and optionally enables automatic
-GoodCRC. Set CONTROL0 first: automatic GoodCRC rejects AUTO_PRE and
-requires it to stay clear (DS p. 11, Tables 19, 22). Enable the corresponding
-SOP* filter for automatic responses beyond SOP. The GoodCRC revision defaults
-to 01 (DS Table 19; USB PD R3.2 V1.2 §6.1.3). For legacy 00 use
+GoodCRC. Both `set_control0()` and `set_transmitter()` reject combining
+AUTO_PRE and AUTO_CRC with `RouteError::AutoPreamble` before writing
+(DS p. 11, Tables 19, 22). Enable the corresponding SOP* filter for
+automatic responses beyond SOP. The GoodCRC revision defaults to 01
+(DS Table 19; USB PD R3.2 V1.2 §6.1.3). For legacy 00 use
 `set_transmitter_with_revision()` with `GoodCrcRevision::Rev1`. Encodings
 10 and 11 are prohibited. This field does not rewrite outgoing messages.
 
