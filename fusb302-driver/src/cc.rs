@@ -19,6 +19,13 @@ pub enum Cc {
     Cc2 = 2,
 }
 
+impl Cc {
+    /// SWITCHES0 MEAS_CC1/2 selection (DS Table 18).
+    pub const fn measurement_bit(self) -> u8 {
+        (self as u8) << 2
+    }
+}
+
 // DS Table 18: each pair of SWITCHES0 bits addresses CC1 then CC2.
 const PULL_DOWN: u8 = 0x03;
 const MEASURE_CC: u8 = 0x0c;
@@ -42,7 +49,8 @@ pub enum Termination {
 }
 
 impl Termination {
-    fn bits(self, pin: Cc) -> u8 {
+    /// SWITCHES0 termination bits for one pin (DS Table 18).
+    pub const fn bits(self, pin: Cc) -> u8 {
         match self {
             Self::Open => 0,
             Self::Rd => pin as u8,
@@ -230,7 +238,7 @@ impl<B: I2c> Fusb302<B> {
 
     pub(crate) async fn check_tx_pin(&mut self, pin: Cc) -> Result<(), RouteError<B::Error>> {
         let [switches, _, measure] = self.manual_route().await?;
-        if switches & MEASURE_CC != (pin as u8) << 2
+        if switches & MEASURE_CC != pin.measurement_bit()
             || switches & ((pin as u8) << 4) != 0
             || measure & MEAS_VBUS != 0
         {
@@ -298,7 +306,7 @@ impl<B: I2c> Fusb302<B> {
     /// connecting the CC path (DS Tables 18, 20). Wait for settling before sampling.
     pub async fn select_cc(&mut self, pin: Cc, threshold: Dac) -> Result<(), RouteError<B::Error>> {
         let [current, _] = self.editable_route().await?;
-        let switches = (current & !MEASURE_CC) | ((pin as u8) << 2);
+        let switches = (current & !MEASURE_CC) | pin.measurement_bit();
         Self::check_vconn_isolation(switches)?;
         self.write_checked(register::MEASURE, threshold.0, MEASURE_MASK)
             .await?;

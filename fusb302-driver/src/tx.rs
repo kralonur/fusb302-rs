@@ -62,6 +62,24 @@ pub enum GoodCrcRevision {
     Rev2 = 1,
 }
 
+impl Transmitter {
+    /// Encode SWITCHES1 (DS Table 19). This does not validate the live route.
+    pub const fn bits(self, revision: GoodCrcRevision) -> u8 {
+        // SPECREV occupies bits 6:5, data role bit 4 and power role bit 7.
+        let revision = (revision as u8) << 5;
+        let route = match self {
+            Self::Off => 0,
+            Self::Manual(pin) => pin as u8,
+            Self::AutoGoodCrc { pin, power, data } => {
+                let power = (matches!(power, PowerRole::Source) as u8) << 7;
+                let data = (matches!(data, DataRole::Dfp) as u8) << 4;
+                pin as u8 | register::AUTO_CRC | power | data
+            }
+        };
+        revision | route
+    }
+}
+
 /// Rejected before any bus access.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum EncodeError {
@@ -203,31 +221,13 @@ impl<B: I2c> Fusb302<B> {
         mode: Transmitter,
         revision: GoodCrcRevision,
     ) -> Result<(), RouteError<B::Error>> {
-        // DS Table 19: SPECREV occupies bits 6:5.
-        let revision = (revision as u8) << 5;
-        const DATA_ROLE: u8 = 1 << 4;
-        const POWER_ROLE: u8 = 1 << 7;
-        // SWITCHES1 bit 3 is reserved.
+        // SWITCHES1 bit 3 is reserved (DS Table 19).
         const VALID: u8 = 0xf7;
-        let (pin, roles) = match mode {
-            Transmitter::Off => (None, 0),
-            Transmitter::Manual(pin) => (Some(pin), 0),
-            Transmitter::AutoGoodCrc { pin, power, data } => {
-                let power = if power == PowerRole::Source {
-                    POWER_ROLE
-                } else {
-                    0
-                };
-                let data = if data == DataRole::Dfp { DATA_ROLE } else { 0 };
-                (Some(pin), register::AUTO_CRC | power | data)
-            }
-        };
-        let mut value = revision | roles;
-        if let Some(pin) = pin {
+        let value = mode.bits(revision);
+        if let Transmitter::Manual(pin) | Transmitter::AutoGoodCrc { pin, .. } = mode {
             self.check_tx_pin(pin).await?;
-            value |= pin as u8;
         }
-        if roles & register::AUTO_CRC != 0 {
+        if value & register::AUTO_CRC != 0 {
             // DS p. 11, Table 22: AUTO_PRE would start a preamble
             // instead of letting the controller complete a GoodCRC.
             const AUTO_PRE: u8 = 1 << 1;

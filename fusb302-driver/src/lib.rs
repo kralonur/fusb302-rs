@@ -144,6 +144,13 @@ impl<B: I2c> Fusb302<B> {
         Ok(value)
     }
 
+    /// Read and acknowledge just one event register (DS Tables 35, 36, 39).
+    /// A failed or cancelled bus operation may already have cleared the flags.
+    pub async fn take_interrupt(&mut self, reg: register::Interrupt) -> Result<u8, B::Error> {
+        let [value] = self.read(reg as u8).await?;
+        Ok(value)
+    }
+
     /// Read selected configuration and status without clearing events or draining RX.
     pub async fn snapshot(&mut self) -> Result<Snapshot, B::Error> {
         // DS Table 16: separate contiguous ranges. Stop before RESET (0x0c)
