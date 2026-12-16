@@ -76,6 +76,11 @@ pub struct Frame<'a> {
 }
 
 impl<'a> Frame<'a> {
+    /// Number of bytes consumed from the FIFO, including the token and CRC.
+    pub fn fifo_len(&self) -> usize {
+        PREFIX_BYTES + self.data.len() + CRC_BYTES
+    }
+
     pub fn sop(&self) -> Sop {
         self.sop
     }
@@ -240,7 +245,11 @@ pub async fn read_frame<'a, B: I2c>(
     read_nonempty(device, buffer).await.map(Some)
 }
 
-async fn read_nonempty<'a, B: I2c>(
+/// Read a completed packet after the caller has sampled a nonempty RX FIFO.
+/// As with [`read_frame`], require exclusive FIFO ownership and a known
+/// packet boundary. This skips the STATUS read; never call on RX_EMPTY.
+/// Treat cancellation or an error as loss of alignment as in [`read_frame`].
+pub async fn read_nonempty<'a, B: I2c>(
     device: &mut Fusb302<B>,
     buffer: &'a mut [u8; MAX_FRAME_BYTES],
 ) -> Result<Frame<'a>, ReadError<B::Error>> {
