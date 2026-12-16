@@ -14,7 +14,9 @@ async fn inspect<B: I2c>(bus: &mut B) -> Result<Snapshot, B::Error> {
 ```
 
 - `snapshot()` and `status()` leave interrupt latches and the FIFO alone.
-  Sequential reads are not atomic (DS Figure 15 and Table 16).
+  Use `snapshot_by_register()` for exact failure attribution: it reads one
+  byte at a time in `SNAPSHOT_REGISTERS` order instead of four bursts.
+  Neither form is atomic (DS Figure 15 and Table 16).
 - `take_interrupts()` clears events as it reads them (DS Tables 35, 36, 39).
 - `read_fifo()` consumes bytes (DS Table 40). Use the leading token to
   identify each packet, not the last-packet flags in STATUS1 (DS Tables 38, 42).

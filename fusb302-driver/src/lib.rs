@@ -23,6 +23,24 @@ pub enum Address {
     B11 = 0x25,
 }
 
+/// Non-destructive registers in [Fusb302::snapshot_by_register] order
+/// (DS Table 16). Group power with the controls, then all three masks.
+pub const SNAPSHOT_REGISTERS: [u8; 13] = {
+    use register::*;
+    [
+        DEVICE_ID, SWITCHES0, SWITCHES1, CONTROL0, CONTROL1, CONTROL2, CONTROL3, POWER, MASK,
+        MASKA, MASKB, STATUS0, STATUS1,
+    ]
+};
+
+/// The first unsuccessful single-register observation.
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+#[error("snapshot read failed at register {register:#04x}")]
+pub struct SnapshotError<E> {
+    pub register: u8,
+    pub source: E,
+}
+
 /// Selected non-destructive observations (DS Table 16). Not atomic.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Snapshot {
@@ -131,6 +149,26 @@ impl<B: I2c> Fusb302<B> {
             power,
             status: self.status().await?,
         })
+    }
+
+    /// Read the same fields as [Self::snapshot] in [SNAPSHOT_REGISTERS] order.
+    /// One transaction per byte identifies the exact failing register without
+    /// retrying a failed burst. No interrupt or FIFO reads (DS Figure 15, Table 16).
+    pub async fn snapshot_by_register(
+        &mut self,
+    ) -> Result<[u8; SNAPSHOT_REGISTERS.len()], SnapshotError<B::Error>> {
+        let mut values = [0; SNAPSHOT_REGISTERS.len()];
+        for (value, &register) in values.iter_mut().zip(&SNAPSHOT_REGISTERS) {
+            self.bus
+                .write_read(
+                    self.address as u8,
+                    &[register],
+                    core::slice::from_mut(value),
+                )
+                .await
+                .map_err(|source| SnapshotError { register, source })?;
+        }
+        Ok(values)
     }
 
     /// Read only STATUS0 and STATUS1 (DS Tables 37–38).

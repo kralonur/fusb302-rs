@@ -19,6 +19,7 @@ pub(crate) const MASKB: u8 = 0x0f;
 pub(crate) const STATUS1A: u8 = 0x3d;
 pub(crate) const INTERRUPTA: u8 = 0x3e;
 pub(crate) const STATUS0: u8 = 0x40;
+pub(crate) const STATUS1: u8 = 0x41;
 /// DS Table 40: reads advance the FIFO, not the register address.
 pub(crate) const FIFOS: u8 = 0x43;
 
