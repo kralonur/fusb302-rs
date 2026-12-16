@@ -2,7 +2,11 @@
 //! Defaults match power-on reset. Each setter replaces all settings in one
 //! register. One-shot commands preserve only that register's persistent fields.
 
-use crate::{Fusb302, cc::RouteError, register};
+use crate::{
+    Fusb302,
+    cc::RouteError,
+    register::{self, status1},
+};
 use embedded_hal_async::i2c::I2c;
 
 /// HOST_CUR advertisement when a pull-up is enabled in SWITCHES0 (DS Table 22).
@@ -154,6 +158,9 @@ pub struct Control4 {
 // DS Table 22: INT_MASK, HOST_CUR and AUTO_PRE are persistent.
 const CONTROL0_SETTINGS: u8 = 0b0010_1110;
 
+// DS Table 22: self-clearing command, not a persistent setting.
+const TX_START: u8 = 1;
+
 // DS Table 23: SOP filters and BIST_MODE2 are persistent.
 const CONTROL1_SETTINGS: u8 = 0b0111_0011;
 
@@ -262,17 +269,31 @@ impl<B: I2c> Fusb302<B> {
     /// Pulse TX_START for a previously loaded FIFO (DS Table 22).
     /// The caller owns arbitration and must keep BIST_MODE2 off for packets.
     pub async fn start_tx(&mut self) -> Result<(), B::Error> {
-        // DS Table 22: self-clearing command, not a persistent setting.
-        const TX_START: u8 = 1;
         self.control_command(register::CONTROL0, CONTROL0_SETTINGS, TX_START)
             .await
     }
 
-    /// Pulse TX_START after verifying BIST_MODE2 and an empty TX FIFO
-    /// (DS Tables 22–23, 38). Otherwise this can start a normal transmission.
-    /// The caller must arrange an independent cutoff before enabling BIST.
-    pub async fn start_bist_carrier(&mut self) -> Result<(), B::Error> {
-        self.start_tx().await
+    /// Pulse TX_START only with BIST_MODE2 set and the TX FIFO empty
+    /// (DS Tables 22–23, 38). Returns false without writing otherwise.
+    /// Checks are sequential; keep exclusive ownership and arrange an
+    /// independent cutoff before enabling BIST.
+    pub async fn start_bist_carrier(&mut self) -> Result<bool, B::Error> {
+        // DS Table 23: select the alternating carrier instead of a packet.
+        const BIST_MODE2: u8 = 1 << 4;
+        let [control0, control1] = self.read(register::CONTROL0).await?;
+        if control1 & BIST_MODE2 == 0 {
+            return Ok(false);
+        }
+        let tx = self.status().await?.status1;
+        if tx & (status1::TX_EMPTY | status1::TX_FULL) != status1::TX_EMPTY {
+            return Ok(false);
+        }
+        self.write(
+            register::CONTROL0,
+            (control0 & CONTROL0_SETTINGS) | TX_START,
+        )
+        .await?;
+        Ok(true)
     }
 
     /// Request TX FIFO flush without asserting TX_START (DS Table 22).

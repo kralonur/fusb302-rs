@@ -81,7 +81,8 @@ async fn sample<B: I2c>(
   threshold before routing the opposite pin, but cannot establish that a
   cable is present, the rail is valid or another port is not driving it.
   Monitor OCP and temperature faults (DS Tables 10, 29, 35, 38).
-  `disable_vconn()` leaves the previously powered pin open.
+  `disable_vconn()` leaves the previously powered pin open. It skips the
+  write if already off and refuses to change routing during toggle.
 
 ## Configuration and transmission
 
@@ -123,9 +124,10 @@ VCONN under an explicit contract may initiate it; the caller owns those
 checks and subsequent recovery (PD §7.1.4). Do not infer success from
 I_TXSENT or I_HARDSENT (DS Table 35).
 
-For compliance testing, `start_bist_carrier()` pulses TX_START, preserving
-CONTROL0 settings (DS Table 22). It does not set BIST_MODE2, check for a
-request, time the carrier or stop it. Use the supervised sink adapter in
+For compliance testing, `start_bist_carrier()` returns `Ok(false)` without
+writing unless BIST_MODE2 is set and the TX FIFO is empty. `Ok(true)` means
+it issued TX_START (DS Tables 22–23, 38). It does not set BIST_MODE2, check
+for a request, time the carrier or stop it. Use the supervised sink adapter in
 `fusb302-pd` unless you implement those steps and an independent cutoff.
 
 `set_bist_test_data(true)` instead enables automatic RX discard after GoodCRC

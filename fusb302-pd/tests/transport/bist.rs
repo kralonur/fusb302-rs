@@ -88,7 +88,8 @@ const START: &[Step] = &[
     MASKS,
     ALLOW,
     IDLE,
-    Read(6, &[0x24]),
+    Read(6, &[0x24, 0x10]),
+    ALLOW,
     Write(&[6, 0x25]),
 ];
 const STOP: &[Step] = &[Write(&[7, 0]), CONFIG, OFF, MASKS, ALLOW, Write(&[0x0c, 2])];
@@ -150,8 +151,10 @@ fn received_hard_reset_preempts_start_and_remains_latched() {
 }
 
 #[test]
-fn cancelled_start_or_unverified_stop_leaves_cutoff_armed() {
+fn refused_or_cancelled_start_or_unverified_stop_leaves_cutoff_armed() {
     for tail in [
+        // TX no longer empty at the driver's final check: never pulse TX_START.
+        [&START[..START.len() - 2], &[Read(0x40, &[0x83, 0x20])]].concat(),
         [&START[..START.len() - 1], &[Suspend]].concat(),
         [START, &[Write(&[7, 0]), CONFIG, ON, MASKS, ALLOW]].concat(),
     ] {

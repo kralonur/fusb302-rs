@@ -185,6 +185,52 @@ fn live_vconn_stays_isolated_through_pull_changes_and_vbus_measurement() {
 }
 
 #[test]
+fn vconn_shutdown_does_not_write_switches_owned_by_toggle() {
+    run(async {
+        let mut bus = Bus::new();
+        bus.regs[8] = 3; // DS Table 24: DRP toggle running.
+        bus.regs[2] = 3;
+        let mut chip = Fusb302::new(&mut bus, Address::B);
+        chip.disable_vconn().await.unwrap();
+        assert!(bus.writes.is_empty());
+
+        // Inconsistent state: stop toggle before rewriting SWITCHES0.
+        bus.regs[2] = 0x25;
+        let mut chip = Fusb302::new(&mut bus, Address::B);
+        assert!(matches!(
+            chip.disable_vconn().await,
+            Err(RouteError::Toggling)
+        ));
+        assert!(bus.writes.is_empty());
+    });
+}
+
+#[test]
+fn carrier_start_requires_mode_and_empty_tx_fifo() {
+    run(async {
+        // DS Tables 22, 23, 38: no TX_START if a packet could be sent.
+        for (mode, status, start) in [
+            (0, 8, false),
+            (0x10, 0, false),
+            (0x10, 12, false),
+            (0x10, 8, true),
+        ] {
+            let mut bus = Bus::new();
+            bus.regs[6] = 0x24;
+            bus.regs[7] = mode;
+            bus.regs[0x41] = status;
+            let mut chip = Fusb302::new(&mut bus, Address::B);
+            assert_eq!(chip.start_bist_carrier().await.unwrap(), start);
+            if start {
+                assert_eq!(bus.writes, [[6, 0x25]]);
+            } else {
+                assert!(bus.writes.is_empty());
+            }
+        }
+    });
+}
+
+#[test]
 fn fault_or_failed_ocp_readback_prevents_vconn_enable() {
     run(async {
         let mut bus = Bus::new();

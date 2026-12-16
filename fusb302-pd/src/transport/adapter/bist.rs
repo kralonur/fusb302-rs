@@ -85,7 +85,9 @@ impl<B: GatedBus, P: Platform> Sink<B, P> {
         }
         // DS Tables 22–23: TX_START after BIST_MODE2, then clear and verify.
         let device = &mut self.transport.device;
-        device.start_bist_carrier().await.map_err(Error::Bus)?;
+        if !device.start_bist_carrier().await.map_err(Error::Bus)? {
+            return Err(Error::NotQuiescent);
+        }
         let started = self.platform.now_ms();
         while self.platform.now_ms().saturating_sub(started) < NOMINAL_MS
             && self.platform.now_ms().saturating_sub(armed) < MAX_MS

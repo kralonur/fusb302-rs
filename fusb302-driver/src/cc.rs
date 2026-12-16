@@ -415,12 +415,17 @@ impl<B: I2c> Fusb302<B> {
     }
 
     /// Clear both VCONN switches, without restoring old terminations or
-    /// claiming discharge of the rail (DS Table 18).
+    /// claiming discharge of the rail (DS Table 18). Already off is a no-op.
+    /// Stop autonomous toggle before changing SWITCHES0.
     pub async fn disable_vconn(&mut self) -> Result<(), RouteError<B::Error>> {
         let [switches] = self
             .read(register::SWITCHES0)
             .await
             .map_err(RouteError::Bus)?;
+        if switches & VCONN == 0 {
+            return Ok(());
+        }
+        self.check_toggle_stopped().await?;
         self.write_checked(register::SWITCHES0, switches & !VCONN, u8::MAX)
             .await
     }
