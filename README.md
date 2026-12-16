@@ -3,6 +3,12 @@
 Two Rust 2024 `no_std` crates for the onsemi FUSB302B. Neither requires
 an allocator, a specific executor or a board support package.
 
+Use **`fusb302-driver` alone** for the controller. It depends on
+`embedded-hal-async` and `thiserror`, not on `usbpd` or `fusb302-pd`.
+The [register coverage map](fusb302-driver/README.md#register-coverage)
+describes the hardware interface. The fixed-sink restrictions below apply
+to the higher-level transport, not to the driver.
+
 | Crate | Current scope |
 | --- | --- |
 | [fusb302-driver](fusb302-driver/) | Async configuration, CC/VBUS comparators, VCONN, interrupt handling and RX/TX FIFOs |

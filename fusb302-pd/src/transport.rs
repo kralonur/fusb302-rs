@@ -381,6 +381,10 @@ impl<B: GatedBus> Transport<B> {
             State::Waiting(_) => return Err(Error::Busy),
             State::Ready => {}
         }
+        // Debug ordered sets belong to the controller API, not this sink.
+        if matches!(sop, Sop::Debug | Sop::DebugDoublePrime) {
+            return Err(Error::InvalidTx);
+        }
         let header = validate_message(message)?;
         // PD Table 6.2: bit 8 is clear for a sink or port (not a cable
         // plug); bit 5 is reserved when addressing either cable plug.
@@ -453,11 +457,7 @@ impl<B: GatedBus> Transport<B> {
             return Ok(Start::Deferred);
         }
         self.state = State::Waiting(Pending {
-            sop: match sop {
-                tx::Sop::Partner => Sop::Partner,
-                tx::Sop::Cable => Sop::Cable,
-                tx::Sop::CableDoublePrime => Sop::CableDoublePrime,
-            },
+            sop,
             header,
             submitted_ms: now_ms(),
             good_crc_ms: None,

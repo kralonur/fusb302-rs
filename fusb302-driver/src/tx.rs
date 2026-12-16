@@ -1,6 +1,7 @@
-//! Encode a USB PD message before checking whether transmission is permitted.
+//! Encode a FIFO transmission before checking whether it is permitted.
 //! Neither encoding nor submission performs protocol or channel arbitration.
 
+pub use crate::Sop;
 use crate::{
     Fusb302, Status,
     cc::{Cc, RouteError},
@@ -12,6 +13,8 @@ use embedded_hal_async::i2c::I2c;
 const SOP1: u8 = 0x12;
 const SOP2: u8 = 0x13;
 const SOP3: u8 = 0x1b;
+const RESET1: u8 = 0x15;
+const RESET2: u8 = 0x16;
 const PACKSYM: u8 = 0x80;
 const JAM_CRC: u8 = 0xff;
 const EOP: u8 = 0x14;
@@ -49,15 +52,14 @@ pub enum Transmitter {
     },
 }
 
-/// Supported transmit ordered sets (PD Table 5.3), excluding debug addresses.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Sop {
-    /// SOP
-    Partner,
-    /// SOP′
-    Cable,
-    /// SOP″
-    CableDoublePrime,
+/// SWITCHES1.SPECREV for automatic GoodCRC only (DS Table 19).
+/// The other two encodings are prohibited, even for PD3 messages.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum GoodCrcRevision {
+    Rev1 = 0,
+    #[default]
+    Rev2 = 1,
 }
 
 /// Rejected before any bus access.
@@ -66,13 +68,13 @@ pub enum EncodeError {
     /// PACKSYM requires 2 through 30 bytes, including the header (DS Table 41).
     #[error("invalid PACKSYM length: {0}")]
     InvalidLength(usize),
-    /// Only cable transmissions support the legacy trailer.
-    #[error("cannot omit TXOFF for SOP")]
+    /// Only ordinary SOP′ and SOP″ support the legacy trailer.
+    #[error("omitting TXOFF requires SOP′ or SOP″")]
     PartnerRequiresTxOff,
 }
 
-/// A complete I²C write payload: register, four sync tokens, PACKSYM,
-/// up to 30 message bytes and up to four trailer bytes (DS Tables 40–41).
+/// A complete FIFO write, including the register address and final TXON.
+/// Reset signaling uses an ordered set without a message (DS Tables 40–41).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Packet {
     bytes: [u8; MAX_WRITE],
@@ -87,12 +89,27 @@ impl Packet {
         Self::encode(sop, message, &[JAM_CRC, EOP, TXOFF, TXON])
     }
 
+    /// Cable Reset signaling (PD Table 5.4; DS Table 41). No PACKSYM,
+    /// CRC, EOP or GoodCRC. The caller must authorize this as the DFP
+    /// supplying VCONN under an explicit contract and handle protocol
+    /// recovery (PD §7.1.4). Disable automatic retries and resets first.
+    pub fn cable_reset() -> Self {
+        // RST-1, Sync-1, RST-1, Sync-3, then release the driver.
+        const RESET: [u8; 7] = [register::FIFOS, RESET1, SOP1, RESET1, SOP3, TXOFF, TXON];
+        let mut bytes = [0; MAX_WRITE];
+        bytes[..RESET.len()].copy_from_slice(&RESET);
+        Self {
+            bytes,
+            len: RESET.len() as u8,
+        }
+    }
+
     /// Reproduce the legacy cable-only write, omitting TXOFF after EOP.
     /// This skips the explicit driver turn-off (DS Table 41); PD Table 5.3
     /// specifies the ordered sets, not such a workaround. Use only on hardware
     /// where line release has been verified. Prefer [`Self::new`].
     pub fn legacy_without_txoff(sop: Sop, message: &[u8]) -> Result<Self, EncodeError> {
-        if sop == Sop::Partner {
+        if !matches!(sop, Sop::Cable | Sop::CableDoublePrime) {
             return Err(EncodeError::PartnerRequiresTxOff);
         }
         Self::encode(sop, message, &[JAM_CRC, EOP, TXON])
@@ -105,11 +122,13 @@ impl Packet {
         }
         let mut bytes = [0; MAX_WRITE];
         bytes[0] = register::FIFOS;
-        // PD Table 5.3: map Sync-1/2/3 to the DS Table 41 SOP1/2/3 tokens.
+        // PD Table 5.3: map Sync-1/2/3 and RST-2 to DS Table 41 tokens.
         bytes[1..5].copy_from_slice(match sop {
             Sop::Partner => &[SOP1, SOP1, SOP1, SOP2],
             Sop::Cable => &[SOP1, SOP1, SOP3, SOP3],
             Sop::CableDoublePrime => &[SOP1, SOP3, SOP1, SOP3],
+            Sop::Debug => &[SOP1, RESET2, RESET2, SOP3],
+            Sop::DebugDoublePrime => &[SOP1, RESET2, SOP3, SOP2],
         });
         bytes[5] = PACKSYM | message.len() as u8;
         let end = 6 + message.len();
@@ -172,9 +191,20 @@ impl<B: I2c> Fusb302<B> {
     /// Automatic GoodCRC requires CONTROL0.AUTO_PRE clear as well as
     /// SWITCHES1.AUTO_CRC set (DS p. 11, Tables 19 and 22).
     pub async fn set_transmitter(&mut self, mode: Transmitter) -> Result<(), RouteError<B::Error>> {
-        // DS Table 19: SPECREV=01; 10 and 11 are "Do Not Use". PD §6.1.3
-        // permits GoodCRC revision 01 for received PD 3.x as well as 2.0.
-        const REVISION_2: u8 = 1 << 5;
+        // PD §6.1.3 permits 01 for received PD 3.x as well as 2.0.
+        self.set_transmitter_with_revision(mode, GoodCrcRevision::Rev2)
+            .await
+    }
+
+    /// Like [Self::set_transmitter], with explicit hardware GoodCRC revision.
+    /// Does not change any header supplied to [Packet::new].
+    pub async fn set_transmitter_with_revision(
+        &mut self,
+        mode: Transmitter,
+        revision: GoodCrcRevision,
+    ) -> Result<(), RouteError<B::Error>> {
+        // DS Table 19: SPECREV occupies bits 6:5.
+        let revision = (revision as u8) << 5;
         const AUTO_CRC: u8 = 1 << 2;
         const DATA_ROLE: u8 = 1 << 4;
         const POWER_ROLE: u8 = 1 << 7;
@@ -193,7 +223,7 @@ impl<B: I2c> Fusb302<B> {
                 (Some(pin), AUTO_CRC | power | data)
             }
         };
-        let mut value = REVISION_2 | roles;
+        let mut value = revision | roles;
         if let Some(pin) = pin {
             self.check_tx_pin(pin).await?;
             value |= pin as u8;
@@ -211,6 +241,17 @@ impl<B: I2c> Fusb302<B> {
             }
         }
         self.write_checked(register::SWITCHES1, value, VALID).await
+    }
+
+    /// Load the FIFO without TXON (DS Table 41). Start separately with
+    /// [Self::start_tx]. The caller must ensure an empty, idle TX FIFO,
+    /// exclude autonomous starts and flush uncertain data before reuse.
+    pub async fn load_tx(&mut self, packet: &Packet) -> Result<(), B::Error> {
+        let bytes = packet.as_bytes();
+        // Every Packet constructor appends exactly one final TXON command.
+        self.bus
+            .write(self.address as u8, &bytes[..bytes.len() - 1])
+            .await
     }
 
     /// Submit a prepared packet in one write, starting TX (DS Tables 40–41).

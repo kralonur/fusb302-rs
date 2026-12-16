@@ -154,7 +154,7 @@ impl<B: I2c> Fusb302<B> {
     pub async fn toggle_status(&mut self) -> Result<ToggleStatus, B::Error> {
         let [status] = self.read(register::STATUS1A).await?;
         // DS Table 34: TOGSS occupies bits 5:3; 011 and 100 are undefined.
-        Ok(match (status >> 3) & 0b111 {
+        Ok(match (status & register::status1a::TOGSS) >> 3 {
             0 => ToggleStatus::Running,
             1 => ToggleStatus::Source(Cc::Cc1),
             2 => ToggleStatus::Source(Cc::Cc2),
@@ -171,8 +171,7 @@ impl<B: I2c> Fusb302<B> {
             .await
     }
 
-    // SWITCHES0, SWITCHES1 and MEASURE are contiguous (DS Tables 16, 18–20).
-    async fn manual_route(&mut self) -> Result<[u8; 3], RouteError<B::Error>> {
+    pub(crate) async fn check_toggle_stopped(&mut self) -> Result<(), RouteError<B::Error>> {
         let [control] = self
             .read(register::CONTROL2)
             .await
@@ -180,6 +179,12 @@ impl<B: I2c> Fusb302<B> {
         if control & TOGGLE != 0 {
             return Err(RouteError::Toggling);
         }
+        Ok(())
+    }
+
+    // SWITCHES0, SWITCHES1 and MEASURE are contiguous (DS Tables 16, 18–20).
+    async fn manual_route(&mut self) -> Result<[u8; 3], RouteError<B::Error>> {
+        self.check_toggle_stopped().await?;
         self.read(register::SWITCHES0)
             .await
             .map_err(RouteError::Bus)
@@ -319,6 +324,27 @@ impl<B: I2c> Fusb302<B> {
         })
     }
 
+    /// Program and verify the VCONN trip point without energizing either pin.
+    /// Refuse to change protection on a live switch (DS Tables 18, 29).
+    pub async fn set_over_current(
+        &mut self,
+        trip: OverCurrent,
+    ) -> Result<(), RouteError<B::Error>> {
+        let [switches] = self
+            .read(register::SWITCHES0)
+            .await
+            .map_err(RouteError::Bus)?;
+        if switches & VCONN != 0 {
+            return Err(RouteError::VconnActive);
+        }
+        self.write_trip(trip).await
+    }
+
+    async fn write_trip(&mut self, trip: OverCurrent) -> Result<(), RouteError<B::Error>> {
+        // DS Table 29: upper nibble reserved.
+        self.write_checked(register::OCPREG, trip.0, 0x0f).await
+    }
+
     /// Source VCONN on the pin opposite the selected active CC, removing
     /// pulls only from the powered pin (DS Table 18). The caller must verify
     /// orientation, VCONN ownership, TX routing and board limits beforehand.
@@ -344,8 +370,7 @@ impl<B: I2c> Fusb302<B> {
         if status.status1 & (status1::OCP | status1::OVRTEMP) != 0 {
             return Err(RouteError::Fault);
         }
-        // DS Table 29: upper nibble reserved.
-        self.write_checked(register::OCPREG, trip.0, 0x0f).await?;
+        self.write_trip(trip).await?;
         let other = match active {
             Cc::Cc1 => Cc::Cc2,
             Cc::Cc2 => Cc::Cc1,

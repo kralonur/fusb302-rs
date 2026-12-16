@@ -16,12 +16,59 @@ pub(crate) const RESET: u8 = 0x0c;
 pub(crate) const OCPREG: u8 = 0x0d;
 pub(crate) const MASKA: u8 = 0x0e;
 pub(crate) const MASKB: u8 = 0x0f;
+// DS Table 16 and the Fairchild register map (see README); not 00h.
+pub(crate) const CONTROL4: u8 = 0x10;
+pub(crate) const STATUS0A: u8 = 0x3c;
 pub(crate) const STATUS1A: u8 = 0x3d;
 pub(crate) const INTERRUPTA: u8 = 0x3e;
 pub(crate) const STATUS0: u8 = 0x40;
 pub(crate) const STATUS1: u8 = 0x41;
 /// DS Table 40: reads advance the FIFO, not the register address.
 pub(crate) const FIFOS: u8 = 0x43;
+
+/// Non-destructive single-byte reads (DS Table 16). Excludes write-only
+/// RESET, read-clear interrupts, FIFOS and undefined addresses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Readable {
+    DeviceId = DEVICE_ID,
+    Switches0 = SWITCHES0,
+    Switches1 = SWITCHES1,
+    Measure = MEASURE,
+    Slice = SLICE,
+    Control0 = CONTROL0,
+    Control1 = CONTROL1,
+    Control2 = CONTROL2,
+    Control3 = CONTROL3,
+    Mask = MASK,
+    Power = POWER,
+    OcpReg = OCPREG,
+    MaskA = MASKA,
+    MaskB = MASKB,
+    Control4 = CONTROL4,
+    Status0A = STATUS0A,
+    Status1A = STATUS1A,
+    Status0 = STATUS0,
+    Status1 = STATUS1,
+}
+
+/// DS Table 33. A new TX start or Hard Reset command clears failure status.
+pub mod status0a {
+    pub const HARDRST: u8 = 0x01;
+    pub const SOFTRST: u8 = 0x02;
+    /// Internal requests corresponding to POWER bits 3:2.
+    pub const POWER: u8 = 0x0c;
+    pub const RETRYFAIL: u8 = 0x10;
+    pub const SOFTFAIL: u8 = 0x20;
+}
+
+/// DS Table 34. SOP flags describe the last enqueue, not the FIFO head.
+pub mod status1a {
+    pub const RXSOP: u8 = 0x01;
+    pub const RXSOP1DB: u8 = 0x02;
+    pub const RXSOP2DB: u8 = 0x04;
+    pub const TOGSS: u8 = 0x38;
+}
 
 /// DS Table 37.
 pub mod status0 {

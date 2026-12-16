@@ -10,7 +10,7 @@ mod device;
 pub mod register;
 pub mod tx;
 
-pub use device::{InterruptMasks, Power, Reset};
+pub use device::{InterruptMasks, Power, PowerBlocks, Reset};
 
 /// Seven-bit I²C addresses without the R/W bit (DS Table 15).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,13 +78,15 @@ pub struct Interrupts {
     pub main: u8,
 }
 
-/// Address carried by the first byte of an RX FIFO packet (DS Table 42).
+/// Packet address for TX ordered sets and RX FIFO tokens (DS Tables 41–42).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Sop {
     Partner,
     Cable,
     CableDoublePrime,
+    /// SOP′_Debug
     Debug,
+    /// SOP″_Debug
     DebugDoublePrime,
 }
 
@@ -132,6 +134,14 @@ impl<B: I2c> Fusb302<B> {
             .write_read(self.address as u8, &[start], &mut bytes)
             .await?;
         Ok(bytes)
+    }
+
+    /// Inspect one register without consuming events or FIFO data. Ignore
+    /// undefined bits (DS Table 16, note 9). For STATUS0A and STATUS1A see
+    /// [`register::status0a`] and [`register::status1a`].
+    pub async fn read_register(&mut self, reg: register::Readable) -> Result<u8, B::Error> {
+        let [value] = self.read(reg as u8).await?;
+        Ok(value)
     }
 
     /// Read selected configuration and status without clearing events or draining RX.

@@ -6,10 +6,11 @@ use core::{
 };
 use embedded_hal_async::i2c::{ErrorType, I2c, Operation};
 use fusb302_driver::{
-    Address, Fusb302, Power, Reset,
-    cc::{Cc, Dac, Measurement, OverCurrent, RouteError},
-    control::{Control2, Control3, Retries},
-    tx::{DataRole, Packet, PowerRole, Sop, Transmitter},
+    Address, Fusb302, Power, PowerBlocks, Reset,
+    cc::{Cc, Dac, Measurement, OverCurrent, RouteError, ToggleStatus},
+    control::{Control2, Control3, Control4, Retries},
+    register::{Readable, status0a, status1a},
+    tx::{DataRole, GoodCrcRevision, Packet, PowerRole, Sop, Transmitter},
 };
 
 // Emulate ordinary register storage. Keep W/C bits set deliberately so
@@ -45,6 +46,12 @@ impl I2c for Bus {
             [Operation::Write([reg]), Operation::Read(out)] => {
                 let start = usize::from(*reg);
                 out.copy_from_slice(&self.regs[start..start + out.len()]);
+                // DS Tables 35, 36, 39: never consume events during inspection.
+                for irq in [0x3e, 0x3f, 0x42] {
+                    if (start..start + out.len()).contains(&irq) {
+                        self.regs[irq] = 0;
+                    }
+                }
             }
             [Operation::Write(bytes)] => {
                 self.writes.push(bytes.to_vec());
@@ -102,6 +109,10 @@ fn vconn_preserves_the_active_rd_and_blocks_toggle_or_rerouting() {
         ));
         chip.enable_vconn(Cc::Cc2, trip).await.unwrap();
         assert!(matches!(
+            chip.set_over_current(trip).await,
+            Err(RouteError::VconnActive)
+        ));
+        assert!(matches!(
             chip.set_control2(Control2 {
                 toggle: true,
                 ..Default::default()
@@ -140,6 +151,77 @@ fn fault_or_failed_ocp_readback_prevents_vconn_enable() {
             Err(RouteError::Readback { register: 0x0d })
         ));
         assert_eq!(bus.writes, [[0x0d, 7]]);
+    });
+}
+
+#[test]
+fn audio_exit_uses_only_control4_bit_zero_and_requires_stopped_toggle() {
+    run(async {
+        let mut bus = Bus::new();
+        bus.regs[0x10] = 0xfe; // Undefined bits must not be echoed.
+        let mut chip = Fusb302::new(&mut bus, Address::B);
+        let audio = Control4 {
+            exit_on_audio: true,
+        };
+        chip.set_control4(audio).await.unwrap();
+        chip.set_control2(Control2 {
+            toggle: true,
+            rd_only: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        assert!(matches!(
+            chip.set_control4(Control4::default()).await,
+            Err(RouteError::Toggling)
+        ));
+        chip.set_control2(Control2::default()).await.unwrap();
+        chip.set_control4(Control4::default()).await.unwrap();
+        // DS Tables 16, 24, 32: never probe the conflicting 00h address.
+        assert_eq!(bus.writes, [[0x10, 1], [8, 0x23], [8, 2], [0x10, 0]]);
+        bus.ignore = Some(0x10);
+        let mut chip = Fusb302::new(&mut bus, Address::B);
+        assert!(matches!(
+            chip.set_control4(audio).await,
+            Err(RouteError::Readback { register: 0x10 })
+        ));
+    });
+}
+
+#[test]
+fn auxiliary_registers_do_not_consume_interrupts_or_enable_vconn() {
+    run(async {
+        let mut bus = Bus::new();
+        // DS Tables 33–35: internal power request, failed retries, Ra/Ra,
+        // a debug packet and a pending toggle interrupt.
+        bus.regs[0x3c..=0x3e].copy_from_slice(&[0x1c, 0x3a, 0x40]);
+        let mut chip = Fusb302::new(&mut bus, Address::B);
+        assert_eq!(
+            chip.read_register(Readable::Status0A).await.unwrap(),
+            status0a::POWER | status0a::RETRYFAIL
+        );
+        assert_eq!(
+            chip.read_register(Readable::Status1A).await.unwrap(),
+            status1a::TOGSS | status1a::RXSOP1DB
+        );
+        assert_eq!(
+            chip.toggle_status().await.unwrap(),
+            ToggleStatus::AudioAccessory
+        );
+        chip.set_power_blocks(PowerBlocks {
+            bandgap_and_wake: true,
+            receiver_and_references: true,
+            measure: false,
+            oscillator: true,
+        })
+        .await
+        .unwrap();
+        chip.set_over_current(OverCurrent::from_milliamps(100).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(chip.read_register(Readable::OcpReg).await.unwrap(), 8);
+        assert_eq!(chip.take_interrupts().await.unwrap().a, 0x40);
+        assert_eq!(bus.writes, [[0x0b, 0x0b], [0x0d, 8]]);
     });
 }
 
@@ -187,6 +269,59 @@ fn automatic_preamble_prevents_enabling_hardware_goodcrc() {
             Err(RouteError::AutoPreamble)
         ));
         assert!(bus.writes.is_empty());
+    });
+}
+
+#[test]
+fn debug_ordered_sets_use_rst2_and_staged_tx_does_not_start_early() {
+    run(async {
+        let mut bus = Bus::new();
+        bus.regs[2] = 0x08; // CC2 selected.
+        bus.regs[6] = 0x64; // Stale TX_FLUSH must not be replayed.
+        let mut chip = Fusb302::new(&mut bus, Address::B);
+        chip.set_transmitter_with_revision(
+            Transmitter::AutoGoodCrc {
+                pin: Cc::Cc2,
+                power: PowerRole::Source,
+                data: DataRole::Dfp,
+            },
+            GoodCrcRevision::Rev1,
+        )
+        .await
+        .unwrap();
+        for sop in [Sop::Debug, Sop::DebugDoublePrime] {
+            let message = &[0x81, 0];
+            assert!(Packet::legacy_without_txoff(sop, message).is_err());
+            let packet = Packet::new(sop, message).unwrap();
+            chip.load_tx(&packet).await.unwrap();
+            chip.start_tx().await.unwrap();
+        }
+        // PD Table 5.3; DS Tables 19, 22, 41: no TXON until explicit start.
+        assert_eq!(
+            bus.writes,
+            [
+                vec![3, 0x96],
+                vec![
+                    0x43, 0x12, 0x16, 0x16, 0x1b, 0x82, 0x81, 0, 0xff, 0x14, 0xfe
+                ],
+                vec![6, 0x25],
+                vec![
+                    0x43, 0x12, 0x16, 0x1b, 0x13, 0x82, 0x81, 0, 0xff, 0x14, 0xfe
+                ],
+                vec![6, 0x25],
+            ]
+        );
+    });
+}
+
+#[test]
+fn cable_reset_is_not_a_message_or_a_hard_reset() {
+    run(async {
+        let mut bus = Bus::new();
+        let mut chip = Fusb302::new(&mut bus, Address::B);
+        chip.submit_tx(&Packet::cable_reset()).await.unwrap();
+        // PD Table 5.4, DS Table 41: no PACKSYM, JAM_CRC or EOP.
+        assert_eq!(bus.writes, [[0x43, 0x15, 0x12, 0x15, 0x1b, 0xfe, 0xa1]]);
     });
 }
 

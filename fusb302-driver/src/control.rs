@@ -1,4 +1,4 @@
-//! Complete CONTROL register settings (FUSB302B/D Rev. 5, Tables 22–25).
+//! Complete CONTROL register settings (FUSB302B/D Rev. 5, Tables 22–25, 32).
 //! Defaults match power-on reset. Each setter replaces all settings in one
 //! register. One-shot commands preserve only that register's persistent fields.
 
@@ -93,7 +93,7 @@ pub struct Control2 {
     pub toggle: bool,
     pub mode: ToggleMode,
     pub delay: ToggleDelay,
-    /// Stop on Rd but not Ra.
+    /// Stop on Rd but not Ra, subject to [Control4::exit_on_audio].
     pub rd_only: bool,
     /// Enable wake detection when powered appropriately (DS Table 27).
     pub wake: bool,
@@ -144,6 +144,13 @@ impl Control3 {
     }
 }
 
+/// CONTROL4 (DS Tables 16, 32). Only bit 0 is defined.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Control4 {
+    /// Also stop on Ra on both pins when [Control2::rd_only] is set.
+    pub exit_on_audio: bool,
+}
+
 // DS Table 22: INT_MASK, HOST_CUR and AUTO_PRE are persistent.
 const CONTROL0_SETTINGS: u8 = 0b0010_1110;
 
@@ -187,6 +194,19 @@ impl<B: I2c> Fusb302<B> {
         self.write(register::CONTROL3, settings.bits()).await
     }
 
+    /// Set and verify TOG_EXIT_AUD before starting autonomous toggle.
+    /// Does not start toggle or change CONTROL2 (DS Tables 24, 32).
+    pub async fn set_control4(&mut self, settings: Control4) -> Result<(), RouteError<B::Error>> {
+        self.check_toggle_stopped().await?;
+        const TOG_EXIT_AUD: u8 = 1;
+        self.write_checked(
+            register::CONTROL4,
+            u8::from(settings.exit_on_audio),
+            TOG_EXIT_AUD,
+        )
+        .await
+    }
+
     /// Check all persistent CONTROL3 fields, ignoring the command and
     /// reserved bits (DS Table 25).
     pub async fn control3_matches(&mut self, settings: Control3) -> Result<bool, B::Error> {
@@ -227,14 +247,20 @@ impl<B: I2c> Fusb302<B> {
         self.write(reg, (current & settings) | command).await
     }
 
-    /// Pulse TX_START after verifying BIST_MODE2 and an empty TX FIFO
-    /// (DS Tables 22–23, 38). Otherwise this can start a normal transmission.
-    /// The caller must arrange an independent cutoff before enabling BIST.
-    pub async fn start_bist_carrier(&mut self) -> Result<(), B::Error> {
+    /// Pulse TX_START for a previously loaded FIFO (DS Table 22).
+    /// The caller owns arbitration and must keep BIST_MODE2 off for packets.
+    pub async fn start_tx(&mut self) -> Result<(), B::Error> {
         // DS Table 22: self-clearing command, not a persistent setting.
         const TX_START: u8 = 1;
         self.control_command(register::CONTROL0, CONTROL0_SETTINGS, TX_START)
             .await
+    }
+
+    /// Pulse TX_START after verifying BIST_MODE2 and an empty TX FIFO
+    /// (DS Tables 22–23, 38). Otherwise this can start a normal transmission.
+    /// The caller must arrange an independent cutoff before enabling BIST.
+    pub async fn start_bist_carrier(&mut self) -> Result<(), B::Error> {
+        self.start_tx().await
     }
 
     /// Request TX FIFO flush without asserting TX_START (DS Table 22).

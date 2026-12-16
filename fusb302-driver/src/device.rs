@@ -20,6 +20,16 @@ pub enum Power {
     All = 0b1111,
 }
 
+/// Individual POWER enables (DS Table 27). Prefer [Power] presets unless
+/// managing block dependencies directly, e.g. receiver references for measurement.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct PowerBlocks {
+    pub bandgap_and_wake: bool,
+    pub receiver_and_references: bool,
+    pub measure: bool,
+    pub oscillator: bool,
+}
+
 /// Local self-clearing commands (DS Table 28), not on-wire Hard Reset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -46,6 +56,15 @@ impl<B: I2c> Fusb302<B> {
     /// Replace POWER without setting reserved bits (DS Table 27).
     pub async fn set_power(&mut self, power: Power) -> Result<(), B::Error> {
         self.write(register::POWER, power as u8).await
+    }
+
+    /// Replace `PWR[3:0]` with the reserved bits clear (DS Table 27).
+    pub async fn set_power_blocks(&mut self, blocks: PowerBlocks) -> Result<(), B::Error> {
+        let bits = (blocks.bandgap_and_wake as u8)
+            | ((blocks.receiver_and_references as u8) << 1)
+            | ((blocks.measure as u8) << 2)
+            | ((blocks.oscillator as u8) << 3);
+        self.write(register::POWER, bits).await
     }
 
     /// Issue a local reset. Acknowledging the write does not verify recovery.

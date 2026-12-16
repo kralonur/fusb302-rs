@@ -407,9 +407,15 @@ fn extended_request_is_submitted_as_one_padded_packet() {
 }
 
 #[test]
-fn invalid_extended_tx_never_touches_hardware() {
+fn invalid_or_debug_tx_never_touches_hardware() {
     run(async {
         let mut port = session(&[]);
+        for sop in [Sop::Debug, Sop::DebugDoublePrime] {
+            assert!(matches!(
+                port.start(sop, MESSAGE, StartPd3Contract, || 0).await,
+                Err(Error::InvalidTx)
+            ));
+        }
         for msg in [
             &[0x81, 0x90, 0, 0x8c, 0, 1][..], // non-zero padding
             &[0x81, 0x90, 0, 0x8e, 0, 0],     // reserved bit
