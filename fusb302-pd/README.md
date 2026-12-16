@@ -2,9 +2,10 @@
 
 Allocation-free USB PD framing and asynchronous sink transport for the FUSB302B.
 **DS** refers to [onsemi FUSB302B/D, Rev. 5 (August 2021)](https://www.onsemi.com/download/data-sheet/pdf/fusb302b-d.pdf).
-**PD** refers to USB Power Delivery R3.2 V1.2 (August 2026).
-
-**TC** refers to USB Type-C Release 2.5 (March 2026).
+**PD** refers to USB Power Delivery R3.2 V1.2 (August 2026), **PD2** to
+USB Power Delivery R2.0 V1.3 and **TC** to
+[USB Type-C Release 2.5](https://www.usb.org/document-library/usb-type-cr-cable-and-connector-specification-release-25)
+(March 2026).
 
 ## Fixed sink attachment
 
@@ -12,8 +13,11 @@ Allocation-free USB PD framing and asynchronous sink transport for the FUSB302B.
 write registers. With Rd on both pins and VCONN off, call `observe` with
 monotonic milliseconds, a settled CC1/CC2 measurement pair, and qualified
 VBUS at least every 3 ms. It requires one unambiguous Rp orientation for
-110 ms and detected VBUS. Brief opens are filtered for 15 ms; a missed
-scan restarts qualification (TC §4.5.2.2.4 and Table 4-34).
+110 ms and detected VBUS. A brief open or signaling activity on the
+candidate pin is tolerated for less than 15 ms since the last quiet Rp,
+only with the other pin open. A missed scan restarts qualification. A
+fresh, quiet Rp is required to attach (TC §4.5.2.2.4.2, Table 4-34;
+PD §7.31.3.1, Table 7.9; DS Table 37).
 
 After attachment keep Rd on the active pin. Call `observe_vbus` without
 rerouting CC. Use contract-appropriate disconnect thresholds and report
@@ -34,7 +38,12 @@ A packet fits in a 35-byte RX buffer, including the token and CRC. This
 supports individual chunks of a block up to 260 bytes, chunk requests,
 and unchunked payloads up to 26 bytes. Longer **unchunked** packets are
 unsupported: do not advertise unrestricted unchunked capability. The caller
-owns chunk ordering, requests and reassembly (PD §6.1.4; DS Tables 40–42).
+owns chunk ordering, requests and reassembly (PD §§6.1.4, 6.5.1.1, Tables
+6.48, 6.65; DS p. 11, Tables 40–42). For chunk numbers 10–15 the active
+transport ignores an otherwise valid packet only after consuming its bounded
+length and checking its CRC. Diagnostic readers report
+`FrameError::InvalidChunkNumber`. Bad CRC and uncertain alignment still
+halt active reception. Extended cable requests must be chunked.
 
 ## Passive capture
 
@@ -67,7 +76,8 @@ select orientation, flush a live FIFO or make an active port passive.
 ## Sink transport
 
 1. Configure an attached sink, settled CC measurement, VBUS sensing,
-   SOP filters, TX pin and hardware GoodCRC. Start at a known FIFO boundary.
+   SOP filters, TX pin and hardware GoodCRC (AUTO_CRC set and AUTO_PRE
+   clear; DS p. 11, Tables 19, 22–23). Start at a known FIFO boundary.
    Give `transport::Transport` sole ownership of the controller.
 2. For TX implement `fusb302_driver::tx::GatedBus`. Hold one bus lease from
    sampling STATUS0/1 through TXON. Bound that delay on the actual target;
@@ -86,7 +96,14 @@ select orientation, flush a live FIFO or make an active port passive.
    acknowledge TX. The first observation anchors response timing. Without
    I_TXSENT, confirmation waits for the 15 ms firmware observation window
    and empty TX FIFO. This is not the hardware CRC timer. Hardware performs
-   retries; do not layer a software retry loop on top (DS Tables 12, 25, 35).
+   retries; do not layer a software retry loop on top (DS Tables 12, 25, 35;
+   PD §§6.1.2–3, 9.1.2.2.1.6).
+6. On I_COLLISION the attempted transmission did not occur, but RX continues
+   (DS Table 39). A valid crossing SOP interrupts TX; the transport preserves
+   the packet, flushing and verifying only residual TX bytes if necessary
+   (DS Tables 22, 38; PD §7.3, Table 7.3). Conflicting TX evidence or a
+   collision without a completed SOP by the confirmation deadline halts
+   the session. No automatic retry is inferred from noise.
 
 ## Using the sink with usbpd
 
@@ -94,8 +111,8 @@ select orientation, flush a live FIFO or make an active port passive.
 Use the **same Git source and revision** for your protocol stack. Configure
 the attached sink as above, with SOP only. The adapter handles hardware
 retries, matching GoodCRC timing and up to two messages arriving during TX.
-It never passes cable traffic to the SOP protocol layer. The two extensions
-below are disabled by default.
+It never passes cable traffic to the SOP protocol layer. Cable access and
+BIST are disabled by default.
 
 ```rust
 use fusb302_driver::{Fusb302, tx::GatedBus};
@@ -111,7 +128,17 @@ Implement `Platform` with a monotonic clock, a wait that wakes on interrupts
 **and** a short timer, and an AMS classifier. A Request that answers
 Source_Capabilities is a response; a new Request under an explicit PD3
 contract needs SinkTxOK. The wire bytes alone cannot tell them apart.
-`wait_for_vbus` checks only VBUSOK, not voltage safety or attachment.
+
+`wait_for_vbus` and the final SOP transmit gate use `Platform::vbus_present`.
+The default checks VBUSOK, not voltage safety or attachment. DS Table 10
+lists a 4.0 V maximum threshold; Table 39 describes a 4.5 V transition.
+Do not infer a precise disconnect threshold from this bit. For independent
+sensing or low-voltage PPS, supply a fresh, contract-qualified decision
+(TC Table 4-3) or exclude those contracts. Fail closed on stale readings.
+This hook runs inside the bus lease: do not block or start another bus
+transaction. It does not relax SinkTxOK, replace continuous supervision
+or expand the chip's 4–21 V recommended VBUS range (DS Tables 7–8).
+The lower-level equivalent is `Transport::start_with_vbus`.
 
 Supervise the session and use `Platform::on_halt` to signal the owner.
 Cancelling an idle receive wait is safe. Cancelling I/O or a submitted
@@ -136,8 +163,9 @@ configuration. It does not swap roles or turn VCONN on or off.
 Use `CableStart::Fresh` only for known fresh SOP′ state. After a VCONN
 swap use `AfterVconnSwap`: the adapter first synchronizes with SOP′
 Soft_Reset and Accept (PD §§6.1.3.2, 7.1.1). Both starts use the PD3
-SinkTxOK gate, even if the cable answers at PD2. The 50 ms VDM timer
-starts at the observed GoodCRC, not late TX confirmation (§7.31.11.1).
+SinkTxOK gate, even if the cable answers at PD2. The VDM timer starts
+at the observed GoodCRC, not late TX confirmation: 50 ms for PD3 requests,
+30 ms for PD2 (PD §7.31.11.1, Table 7.9; PD2 Table 6-32).
 SOP traffic takes priority and is queued with its original IDs.
 
 Normal returns restore and verify CONTROL1 and CONTROL3. `Deferred` means
@@ -145,8 +173,43 @@ nothing was submitted. After submission, `Timeout` means no identity result,
 including interruption by SOP; it does **not** prove an unmarked cable.
 Do not automatically retry or recreate a session to reset cable IDs. No
 SOP″ discovery, mode entry, or power authorization is inferred from VDOs.
-After an error or cancellation, supervise recovery; SOP′ reception may
+After an error or cancellation, supervise recovery; cable reception may
 still be enabled and VCONN remains the application's responsibility.
+A failed synchronization requires policy recovery, not a fresh probe
+(PD §§7.7, 9.2.26.2.3). This adapter does not issue Cable Reset.
+
+### Follow-up cable queries
+
+After an Identity ACK, authorize each `Sink::query_cable` separately
+with `Platform::allow_cable_query`. Keep `cable_ready` valid for the same
+attachment and uninterrupted VCONN tenure. Both checks run at the final
+bus gate and during the exchange. Revoke access permanently if roles,
+power or attachment change. These methods supplement the fork's `Driver`;
+the application must have exclusive access to the concrete sink.
+
+| `CableQuery` | Eligibility and response | PD reference |
+| --- | --- | --- |
+| `Svids` | Modal cable, SOP′. Up to 12 SVIDs per page in wire order. | Table 6.46, §8.6.2 |
+| `Modes(svid)` | Nonzero SVID from the current page. Up to six opaque VDOs. | §§6.4.12.5, 8.6.3 |
+| `Status` | PD3 SOP′, active or optionally passive. Two-byte cable SDB, not partner status. | §6.3.18, Table 6.52 |
+| `SecondStatus` | PD3 SOP″ only for an active cable with a second controller. | Tables 6.43, 7.5 |
+| `Manufacturer` | PD3 SOP′. VID, PID and 0–21 bytes before the required NUL. | Tables 6.56–57 |
+| `Revision` | PD3 active cable SOP′. Raw Revision Message Data Object. | Table 6.31, §7.25 |
+
+SOP′ discovery applies to both plugs; **never send discovery to SOP″**
+(§8.7.1.2). SOP′ and SOP″ maintain separate MessageIDs and duplicate
+history. After a VCONN swap the first SOP″ query also performs its own
+Soft_Reset/Accept (§§7.1.1, 7.32.1–3). Follow-ups retain the common
+PD and structured VDM versions (§§6.1.3.2, 8.5.1).
+
+Request modes of interest before advancing the page. While `more` is true,
+request the next page; a lost GoodCRC can repeat a page. Deduplicate IDs
+and bound attempts in application policy (§8.6.2.1). No automatic paging,
+mode entry or retry. After BUSY, wait at least 50 ms (§7.31.11.4); don't
+retry a NAK (§8.6). `Deferred` means the requested query was not sent,
+though plug synchronization may have completed. A timed-out or preempted
+query retires cable access. Check `halted()` after errors: an unapproved
+query is refused before I/O, whereas a failed handoff requires recovery.
 
 ### BIST Carrier Mode
 
@@ -157,13 +220,29 @@ FIFO time, and arm an **independent** shutdown that survives lost I²C or
 a cancelled future. Otherwise leave it disabled. The adapter targets 45 ms,
 clears and checks BIST_MODE2, resets local PD logic and ends the session
 without sending Hard Reset. The supervisor owns transition to default.
-This is not BIST Test Data mode (DS Tables 22–23, 25, 28; PD §§7.31.6,
-9.2.26.4.1.1). Verify actual carrier duration and automatic SOP′ GoodCRC
-on hardware before deployment.
+Entry must be within 300 ms of request GoodCRC; the carrier must last
+30–60 ms (DS Tables 22–23, 25, 28; PD §§7.31.6, 9.2.26.4.1.1, Table 7.9).
+
+### BIST Test Data
+
+Immediately after `Driver::receive` delivers a policy-approved, nonduplicate
+Test Data request, call `Sink::bist_test_data` explicitly. The mode is B31:28
+= 1000; ignore B27:0 (PD Table 6.23). The adapter requires a powered SOP-only
+sink with matching CC/TX, hardware GoodCRC and no VCONN. Implement
+`arm_bist_test_data`, `bist_test_data_valid` and `disarm_bist_test_data`
+on `Platform`. Confirm Ready, fixed 5 V, measured vSafe5V and timely entry.
+Independently supervise detach, reset, cancellation and stalled I²C.
+
+The controller acknowledges then discards incoming traffic. There is **no
+carrier timer**. Only tester Hard Reset followed by verified BIST_TMODE
+clear returns success (DS p. 12, Table 25; PD §§6.4.3.1, 9.2.26.4.2.1).
+Then transition to default. Every armed exit ends the session. On failure
+or cancellation keep supervision armed and verify shutdown before reuse.
+Shared Capacity BIST is not a mode of this fixed sink (§6.4.3.2).
 
 ## Recovery
 
-A collision, Hard Reset, uncertain I/O, malformed RX or cancelled in-flight
+An unresolved collision, Hard Reset, uncertain I/O, malformed RX or cancelled in-flight
 operation halts the transport. Record `take_flags()` and use `into_device()`
 to reclaim the controller. This does not turn off VCONN or stop autonomous
 hardware actions. Quiesce the port before calling `transport::recover`.
@@ -172,6 +251,23 @@ logic, flushes both FIFOs and checks live status. Inspect the returned
 interrupts before reconfiguration. It does **not** send a Hard Reset,
 restore an electrical state, or authorize resuming a contract.
 
-The policy layer owns MessageID counters, duplicate suppression, Soft_Reset
+The policy layer owns SOP MessageID counters, duplicate suppression, Soft_Reset
 responses, power transitions and attachment. No executor or timer crate is
 required. The host tests simulate I²C; they do not verify wire timing.
+
+## Hardware validation
+
+Before deployment, use independent measurements and a PD analyzer to verify:
+
+- CC settling, debounce and contract-specific VBUS loss on both orientations
+  (TC Tables 4-3, 4-34). Validate the VBUS pin's electrical limits separately.
+- Time from status sampling to TXON under bus contention, retry counts,
+  collision behavior and GoodCRC roles, address, ID and timing for every
+  enabled SOP* (DS Tables 19, 22–25, 39–42; PD §§7.2–3, 7.32).
+- VCONN qualification, fault handling, per-plug synchronization and return
+  to SOP-only reception (TC Table 4-24; PD §7.1.1).
+- Actual carrier entry, duration and independent cutoff; Test Data GoodCRC
+  under sustained traffic and verified exit on tester Hard Reset. Verify
+  recovery after cancellation and bus loss (PD §§7.31.6, 9.2.26.4).
+
+These are physical acceptance checks, not claims of USB-IF compliance.

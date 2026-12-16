@@ -2,14 +2,18 @@
 use super::*;
 use fusb302_pd::{
     arbitration::Access,
-    transport::{CableStart, Platform, Sink},
+    transport::{CableQuery, CableReply, CableStart, Platform, Sink},
 };
 use usbpd_traits::{CableStatus, Driver, DriverRxError, VDM_RESPONSE_MS};
+
+#[path = "cable/queries.rs"]
+mod queries;
 
 struct Host {
     start: Option<CableStart>,
     ms: u64,
     suspend: bool,
+    query_until_ms: u64,
 }
 
 impl Platform for Host {
@@ -26,6 +30,9 @@ impl Platform for Host {
         panic!("no SOP TX")
     }
     fn on_halt(&mut self) {}
+    fn allow_cable_query(&self, _: CableQuery) -> bool {
+        self.ms < self.query_until_ms
+    }
     fn cable_ready(&self) -> Option<CableStart> {
         self.start
     }
@@ -36,6 +43,7 @@ fn sink(script: &[Step], start: CableStart) -> Sink<Bus<'_>, Host> {
         session(script).into_device(),
         Host {
             start: Some(start),
+            query_until_ms: u64::MAX,
             ms: 0,
             suspend: false,
         },
@@ -103,6 +111,15 @@ fn early_identity_survives_late_sent_and_never_changes_partner_ids() {
         );
         assert!(!port.halted());
         assert!(port.discover_cable(6, Some(3)).await.is_err());
+        // Passive, nonmodal: no second plug or SVID discovery (Table 7.5).
+        for query in [
+            CableQuery::SecondStatus,
+            CableQuery::Svids,
+            CableQuery::Modes(1),
+        ] {
+            assert!(port.query_cable(query).await.is_err());
+        }
+        assert!(!port.halted());
         assert!(port.into_parts().0.into_inner().0.is_empty());
     });
 }
@@ -182,6 +199,7 @@ fn refuses_unauthorized_or_wrong_role_and_verifies_restore_after_defer() {
             session(&[]).into_device(),
             Host {
                 start: None,
+                query_until_ms: 0,
                 ms: 0,
                 suspend: false,
             },
@@ -284,6 +302,7 @@ fn response_timer_starts_at_goodcrc_and_cancellation_cannot_reopen_filter() {
                 start: Some(CableStart::Fresh),
                 ms: 0,
                 suspend: true,
+                query_until_ms: 0,
             },
         );
         assert!(

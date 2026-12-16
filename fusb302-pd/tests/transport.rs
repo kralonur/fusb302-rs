@@ -291,6 +291,31 @@ fn faults_and_stale_evidence_never_complete_a_send() {
 }
 
 #[test]
+fn collision_without_a_completed_sop_never_claims_delivery_or_an_empty_outbox() {
+    run(async {
+        // DS Table 39: I_COLLISION alone is not a completed RX frame.
+        let mut port = submitted(&[
+            IDLE,
+            RETRIES,
+            VERIFY,
+            ALLOW,
+            SEND,
+            Read(0x3e, &[0, 0, 0xc3, 0x20, 2]),
+            IDLE,
+        ])
+        .await;
+        let mut buf = [0; MAX_FRAME_BYTES];
+        assert_eq!(port.poll(&mut buf, || 101).await.unwrap().tx, Tx::Waiting);
+        assert!(matches!(
+            port.poll(&mut buf, || 115).await,
+            Err(Error::Collision)
+        ));
+        assert!(port.halted());
+        assert_eq!(port.take_flags(), [0, 0, 2]);
+    });
+}
+
+#[test]
 fn final_gate_refuses_late_sinktxng_or_rx_without_writing_fifo() {
     run(async {
         let mut port = session(&[
@@ -396,6 +421,15 @@ fn invalid_extended_tx_never_touches_hardware() {
                 Err(Error::Frame(_))
             ));
         }
+        // PD §6.5.1.1: an otherwise valid unchunked Get_Manufacturer_Info
+        // is never valid to either plug, even for just two data bytes.
+        for sop in [Sop::Cable, Sop::CableDoublePrime] {
+            assert!(matches!(
+                port.start(sop, &[0x86, 0x80, 2, 0, 0, 0], StartPd3Contract, || 0)
+                    .await,
+                Err(Error::InvalidTx)
+            ));
+        }
         assert!(!port.halted());
     });
 }
@@ -446,5 +480,87 @@ fn recovery_refuses_live_rx_and_flushes_both_fifos_after_disconnect() {
         let events = recover(&mut chip).await.unwrap();
         assert_eq!(events.status.status1, 0x28);
         assert!(chip.into_inner().0.is_empty());
+    });
+}
+
+#[test]
+fn invalid_chunk_numbers_do_not_hide_a_coalesced_ack() {
+    run(async {
+        // PD Table 6.48: request 10 and full data chunk 15. CRCs from zlib.
+        const FULL: [u8; 30] = {
+            let mut bytes = [0; 30];
+            bytes[26] = 0x26;
+            bytes[27] = 0xdc;
+            bytes[28] = 0xcd;
+            bytes[29] = 0xb2;
+            bytes
+        };
+        let mut port = submitted(&[
+            IDLE,
+            RETRIES,
+            VERIFY,
+            ALLOW,
+            SEND,
+            Read(0x3e, &[4, 1, 0x83, 8, 0x10]),
+            RX,
+            Read(0x43, &[0xe0, 0x81, 0x90]),
+            Read(0x43, &[0, 0xd4]),
+            Read(0x43, &[0, 0, 0x22, 0xdc, 0xa8, 0x3f]),
+            Read(0x3e, &[0, 0, 0x83, 8, 0]),
+            RX,
+            Read(0x43, &[0xe0, 0x81, 0xf0]),
+            Read(0x43, &[4, 0xf9]),
+            Read(0x43, &FULL),
+            Read(0x3e, &[0, 0, 0x83, 8, 0]),
+            RX,
+            ACK,
+            CRC,
+        ])
+        .await;
+        let mut buffer = [0; MAX_FRAME_BYTES];
+        for _ in 0..2 {
+            let report = port.poll(&mut buffer, || 101).await.unwrap();
+            assert!(report.received.is_none() && report.rx_pending);
+            assert_eq!(report.tx, Tx::Waiting);
+        }
+        let report = port.poll(&mut buffer, || 102).await.unwrap();
+        assert_eq!(report.tx, Tx::Acknowledged { at_ms: 102 });
+        assert!(port.into_device().into_inner().0.is_empty());
+    });
+}
+
+#[test]
+fn invalid_chunk_number_does_not_excuse_bad_crc_or_missing_ndo() {
+    use fusb302_pd::FrameError;
+    run(async {
+        for (script, expected) in [
+            (
+                &[
+                    Read(0x3e, &[0, 1, 0x83, 8, 0x10]),
+                    RX,
+                    Read(0x43, &[0xe0, 0x81, 0x90]),
+                    Read(0x43, &[0, 0xd4]),
+                    Read(0x43, &[0, 0, 0x23, 0xdc, 0xa8, 0x3f]),
+                ][..],
+                FrameError::Crc,
+            ),
+            (
+                &[
+                    Read(0x3e, &[0, 1, 0x83, 8, 0x10]),
+                    RX,
+                    Read(0x43, &[0xe0, 0x81, 0x80]),
+                    Read(0x43, &[0, 0xd4]),
+                ][..],
+                FrameError::InvalidLength,
+            ),
+        ] {
+            let mut port = session(script);
+            assert!(matches!(
+                port.poll(&mut [0; MAX_FRAME_BYTES], || 0).await,
+                Err(Error::Frame(e)) if e == expected
+            ));
+            assert!(port.halted());
+            assert!(port.into_device().into_inner().0.is_empty());
+        }
     });
 }

@@ -41,6 +41,10 @@ pub enum FrameError {
     UnsupportedExtended,
     #[error("invalid extended message header")]
     InvalidExtended,
+    /// PD Table 6.48: chunk number 10..15. On RX, the complete packet
+    /// was consumed and its CRC verified before reporting this error.
+    #[error("out-of-range extended message chunk number")]
+    InvalidChunkNumber,
     #[error("message length disagrees with header")]
     InvalidLength,
     #[error("extended messages require PD 3.x")]
@@ -117,7 +121,8 @@ fn parse_header(message: &[u8]) -> Result<u16, FrameError> {
 
 struct Body {
     len: usize,
-    layout: Option<extended::Layout>,
+    // Only defer errors that leave a trustworthy wire length.
+    layout: Result<Option<extended::Layout>, FrameError>,
 }
 
 impl Body {
@@ -126,14 +131,22 @@ impl Body {
         if header & EXTENDED == 0 {
             return Ok(Self {
                 len: object_bytes,
-                layout: None,
+                layout: Ok(None),
             });
         }
-        let layout = extended::Layout::parse(data)?;
-        Ok(Self {
-            len: layout.wire_len(object_bytes)?,
-            layout: Some(layout),
-        })
+        match extended::Layout::parse(data, object_bytes) {
+            Ok(layout) => Ok(Self {
+                len: layout.wire_len(object_bytes)?,
+                layout: Ok(Some(layout)),
+            }),
+            // PD §6.5.1.1: chunked NDO includes the extended header and
+            // padding. Consume it and check CRC before permitting a skip.
+            Err(e @ FrameError::InvalidChunkNumber) => Ok(Self {
+                len: object_bytes,
+                layout: Err(e),
+            }),
+            Err(e) => Err(e),
+        }
     }
 }
 
@@ -153,7 +166,7 @@ fn validate_message(message: &[u8]) -> Result<u16, FrameError> {
         return Err(FrameError::InvalidLength);
     }
     // PD Table 6.48, Figure 6.1: transmit zero padding only.
-    if let Some(layout) = body.layout {
+    if let Some(layout) = body.layout? {
         // Reserved fields are ignored on RX, but the sender must clear
         // them (PD glossary, Tables 6.3 and 6.48: NDO and extended bit 9).
         const RESERVED: u8 = 1 << 1;
@@ -195,7 +208,7 @@ impl Prefix {
             sop: self.sop,
             header: self.header,
             data: &packet[PREFIX_BYTES..end],
-            layout: body.layout,
+            layout: body.layout?,
         })
     }
 }
@@ -213,8 +226,9 @@ pub fn decode(bytes: &[u8]) -> Result<(Frame<'_>, usize), FrameError> {
 /// (DS Table 38). The caller must ensure reception has completed: a nonempty
 /// FIFO alone does not give a byte count. Never interleave other FIFO readers.
 ///
-/// After an error or cancellation, treat alignment as unknown. In particular,
-/// an unsupported header leaves the body unread. No implicit flush or retry.
+/// [`FrameError::InvalidChunkNumber`] reports a fully consumed, CRC-checked
+/// packet. After any other error or cancellation, treat alignment as unknown.
+/// An unsupported header leaves the body unread. No implicit flush or retry.
 pub async fn read_frame<'a, B: I2c>(
     device: &mut Fusb302<B>,
     buffer: &'a mut [u8; MAX_FRAME_BYTES],
@@ -236,7 +250,7 @@ async fn read_nonempty<'a, B: I2c>(
     device.read_fifo(head).await.map_err(ReadError::Bus)?;
     let prefix = Prefix::parse(head)?;
     // PD Table 6.3: NDO alone cannot size an extended packet. Stop after
-    // its second header if the declared layout is invalid or too large.
+    // its second header unless we have a supported, bounded wire length.
     let mut read = 0;
     if prefix.header & EXTENDED != 0 {
         read = extended::HEADER_BYTES;

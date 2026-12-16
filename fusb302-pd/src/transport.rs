@@ -2,7 +2,7 @@
 //! AMS classification and a monotonic millisecond clock. No software retries.
 
 mod adapter;
-pub use adapter::{CableStart, Platform, Sink};
+pub use adapter::{CableQuery, CableReply, CableStart, Platform, Sink};
 
 use crate::{
     Frame, FrameError, MAX_FRAME_BYTES, ReadError, Sop, arbitration::Access, is_good_crc,
@@ -85,7 +85,7 @@ pub enum Tx {
     },
     /// Hardware retries exhausted. Policy owns protocol recovery (PD §7.1.1).
     NotAcknowledged,
-    /// A received Soft_Reset superseded the exchange.
+    /// A received Soft_Reset or an SOP packet during collision superseded TX.
     Interrupted,
 }
 
@@ -106,6 +106,7 @@ struct Pending {
     submitted_ms: u64,
     good_crc_ms: Option<u64>,
     sent: bool,
+    collision: bool,
 }
 
 enum State {
@@ -125,7 +126,8 @@ pub struct Transport<B> {
 
 impl<B> Transport<B> {
     /// Take exclusive ownership at a known FIFO boundary. The application
-    /// must configure the CC path, power, automatic GoodCRC, SOP filters and
+    /// must configure the CC path, power, automatic GoodCRC (AUTO_CRC set,
+    /// AUTO_PRE clear, DS p. 11, Tables 19 and 22), SOP filters and
     /// VBUS sensing beforehand. Do not enable automatic resets or BIST.
     pub fn new(device: Fusb302<B>) -> Self {
         Self {
@@ -162,7 +164,7 @@ fn fault(status: Status) -> bool {
 impl<B: I2c> Transport<B> {
     // DS Tables 35–39: read-clear IRQs can coalesce. Reset/fault/collision
     // outrank successful delivery; never treat I_CRC_CHK as CRC proof.
-    async fn read_irq(&mut self) -> Result<Interrupts, Error<B::Error>> {
+    async fn sample_irq(&mut self) -> Result<Interrupts, Error<B::Error>> {
         let irq = self.device.take_interrupts().await.map_err(Error::Bus)?;
         self.flags[0] |= irq.a;
         self.flags[1] |= irq.b;
@@ -176,6 +178,11 @@ impl<B: I2c> Transport<B> {
         {
             return Err(Error::Fault);
         }
+        Ok(irq)
+    }
+
+    async fn read_irq(&mut self) -> Result<Interrupts, Error<B::Error>> {
+        let irq = self.sample_irq().await?;
         if irq.main & interrupt::I_COLLISION != 0 {
             return Err(Error::Collision);
         }
@@ -183,7 +190,21 @@ impl<B: I2c> Transport<B> {
     }
 
     async fn events(&mut self, pending: Option<&Pending>) -> Result<Interrupts, Error<B::Error>> {
-        let irq = self.read_irq().await?;
+        let irq = if let Some(tx) = pending {
+            let irq = self.sample_irq().await?;
+            // DS Table 39: collision suppresses this TX attempt but RX
+            // continues. Contradictory delivery evidence is not recoverable.
+            if (tx.collision || irq.main & interrupt::I_COLLISION != 0)
+                && (tx.sent
+                    || tx.good_crc_ms.is_some()
+                    || irq.a & (interrupta::I_TXSENT | interrupta::I_RETRYFAIL) != 0)
+            {
+                return Err(Error::Collision);
+            }
+            irq
+        } else {
+            self.read_irq().await?
+        };
         let tx_flags = interrupta::I_TXSENT | interrupta::I_RETRYFAIL;
         if irq.a & (interrupta::I_HARDSENT | interrupta::I_SOFTFAIL) != 0
             || (pending.is_none() && irq.a & tx_flags != 0)
@@ -236,13 +257,14 @@ impl<B: I2c> Transport<B> {
             // Completion hints can coalesce. Drain to observed empty, never
             // by scanning for token patterns (DS Tables 40–42).
             if self.draining && status.status0 & status0::ACTIVITY == 0 {
-                received =
-                    Some(read_nonempty(&mut self.device, buffer).await.map_err(
-                        |err| match err {
-                            ReadError::Bus(e) => Error::Bus(e),
-                            ReadError::Frame(e) => Error::Frame(e),
-                        },
-                    )?);
+                received = match read_nonempty(&mut self.device, buffer).await {
+                    Ok(frame) => Some(frame),
+                    // PD Table 6.48: ignore only after the entire packet
+                    // and CRC have been checked. Keep draining next poll.
+                    Err(ReadError::Frame(FrameError::InvalidChunkNumber)) => None,
+                    Err(ReadError::Bus(e)) => return Err(Error::Bus(e)),
+                    Err(ReadError::Frame(e)) => return Err(Error::Frame(e)),
+                };
             }
         }
         let rx_pending = status.status1 & status1::RX_EMPTY == 0;
@@ -256,7 +278,7 @@ impl<B: I2c> Transport<B> {
             self.reset_pending = false;
         }
         if let Some(ack) = received.as_ref().filter(|f| is_good_crc(f.header())) {
-            // PD §§6.1.3, 6.3.1: revision is ignored for GoodCRC. Identity
+            // PD §§6.1.2–3, 9.1.2.2.1.6: ignore revision for GoodCRC. Identity
             // is per SOP* and MessageID, not a global success interrupt.
             let tx = pending.as_mut().ok_or(Error::UnexpectedAck)?;
             // Cable answers must originate at a plug (PD Table 6.2).
@@ -272,6 +294,10 @@ impl<B: I2c> Transport<B> {
             received = None;
         }
         let tx = if let Some(mut tx) = pending {
+            tx.collision |= irq.main & interrupt::I_COLLISION != 0;
+            if tx.collision && tx.good_crc_ms.is_some() {
+                return Err(Error::Collision);
+            }
             tx.sent |= irq.a & interrupta::I_TXSENT != 0;
             let expired = now.saturating_sub(tx.submitted_ms) >= CONFIRM_MS;
             if irq.a & interrupta::I_RETRYFAIL != 0 {
@@ -279,6 +305,20 @@ impl<B: I2c> Transport<B> {
                     return Err(Error::UnexpectedTx);
                 }
                 Tx::NotAcknowledged
+            } else if tx.collision && received.as_ref().is_some_and(|f| f.sop() == Sop::Partner) {
+                // PD §7.3, Table 7.3: deliver SOP, discard the pending TX.
+                // DS Tables 22, 38: clear only unsent TX bytes, never RX.
+                if status.status1 & status1::TX_EMPTY == 0 {
+                    self.device.flush_tx().await.map_err(Error::Bus)?;
+                    let live = self.device.status().await.map_err(Error::Bus)?;
+                    if fault(live) || live.status1 & status1::TX_EMPTY == 0 {
+                        return Err(Error::RecoveryIncomplete);
+                    }
+                }
+                Tx::Interrupted
+            } else if tx.collision && expired {
+                // Without a valid SOP there is nothing to hand to policy.
+                return Err(Error::Collision);
             } else if reset {
                 Tx::Interrupted
             } else if let Some(at_ms) = tx.good_crc_ms
@@ -319,6 +359,23 @@ impl<B: GatedBus> Transport<B> {
         access: Access,
         now_ms: impl FnOnce() -> u64,
     ) -> Result<Start, Error<B::Error>> {
+        self.start_with_vbus(sop, message, access, now_ms, |status| {
+            status.status0 & status0::VBUSOK != 0
+        })
+        .await
+    }
+
+    /// Like [Self::start], with a synchronous, contract-qualified VBUS check
+    /// at the final bus gate. See [Platform::vbus_present]. Other gates,
+    /// including SinkTxOK, are unchanged.
+    pub async fn start_with_vbus(
+        &mut self,
+        sop: tx::Sop,
+        message: &[u8],
+        access: Access,
+        now_ms: impl FnOnce() -> u64,
+        vbus_present: impl FnOnce(Status) -> bool,
+    ) -> Result<Start, Error<B::Error>> {
         match self.state {
             State::Halted => return Err(Error::Halted),
             State::Waiting(_) => return Err(Error::Busy),
@@ -330,6 +387,11 @@ impl<B: GatedBus> Transport<B> {
         const SOURCE_OR_PLUG: u16 = 1 << 8;
         const DATA_ROLE: u16 = 1 << 5;
         if header & SOURCE_OR_PLUG != 0 || (sop != tx::Sop::Partner && header & DATA_ROLE != 0) {
+            return Err(Error::InvalidTx);
+        }
+        // PD §6.5.1.1: extended port-to-plug messages must be chunked.
+        // validate_message above has checked the extended header length.
+        if sop != tx::Sop::Partner && header & crate::EXTENDED != 0 && message[3] & 0x80 == 0 {
             return Err(Error::InvalidTx);
         }
         if is_good_crc(header) || (soft_reset(header) && header & ID != 0) {
@@ -379,7 +441,7 @@ impl<B: GatedBus> Transport<B> {
             .device
             .submit_if(&packet, |s| {
                 late_fault = fault(s);
-                access.allowed(s)
+                access.allowed_with_vbus(s, vbus_present(s))
             })
             .await
             .map_err(Error::Bus)?;
@@ -400,6 +462,7 @@ impl<B: GatedBus> Transport<B> {
             submitted_ms: now_ms(),
             good_crc_ms: None,
             sent: false,
+            collision: false,
         });
         Ok(Start::Submitted)
     }

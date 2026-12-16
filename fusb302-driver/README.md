@@ -61,7 +61,10 @@ logic resets use RESET (DS Table 28). No write targets CONTROL4: DS Tables
 16 and 32 disagree on its address.
 
 `set_transmitter()` selects one CC pin and optionally enables automatic
-GoodCRC. Its revision field stays at 01 (DS Table 19; USB PD R3.2 V1.2
+GoodCRC. Set CONTROL0 first: automatic GoodCRC rejects AUTO_PRE and
+requires it to stay clear (DS p. 11, Tables 19, 22). Enable the corresponding
+SOP* filter for cable packets. The GoodCRC revision field stays at 01
+(DS Table 19; USB PD R3.2 V1.2
 §6.1.3). `tx::Packet` encodes a message without its CRC; `submit_tx()`
 starts transmission in one I²C write. A successful write does **not** mean
 the peer acknowledged it. For conditional submission, implement
@@ -73,6 +76,12 @@ For compliance testing, `start_bist_carrier()` pulses TX_START, preserving
 CONTROL0 settings (DS Table 22). It does not set BIST_MODE2, check for a
 request, time the carrier or stop it. Use the supervised sink adapter in
 `fusb302-pd` unless you implement those steps and an independent cutoff.
+
+`set_bist_test_data(true)` instead enables automatic RX discard after GoodCRC
+(DS p. 12, Table 25). It preserves retries, rejects automatic resets and
+checks readback. It does not authorize entry or wait for the tester. Clear
+it explicitly with `set_bist_test_data(false)` after tester Hard Reset and
+check for `Ok(true)`; do not assume a local PD reset clears the bit.
 
 Treat configuration and FIFO state as unknown after failed or cancelled
 operations. Dropping a future does not undo a write or turn off VCONN.

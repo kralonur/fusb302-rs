@@ -11,6 +11,7 @@ struct Host {
     ms: u64,
     suspend: bool,
     stopped: bool,
+    measured: Option<bool>,
 }
 
 impl Platform for Host {
@@ -28,6 +29,10 @@ impl Platform for Host {
     fn access(&self, message: &[u8]) -> Access {
         assert_eq!(message, MESSAGE);
         StartPd3Contract
+    }
+
+    fn vbus_present(&self, status: Status) -> bool {
+        self.measured.unwrap_or(status.status0 & 0x80 != 0)
     }
 
     fn on_halt(&mut self) {
@@ -65,6 +70,88 @@ fn vbus_wait_does_not_consume_irqs_and_rx_keeps_padding_not_crc() {
         let (device, host) = port.into_parts();
         assert!(device.into_inner().0.is_empty());
         assert_eq!(host.ms, 1);
+    });
+}
+
+#[test]
+fn measured_vbus_is_checked_at_wait_and_at_submission_without_relaxing_sink_tx_ok() {
+    run(async {
+        // TC Table 4-3: a valid low-voltage contract need not assert VBUSOK.
+        const LOW: Step = Read(0x40, &[3, 0x28]);
+        let mut port = Sink::new(
+            session(&[
+                LOW,
+                IDLE,
+                RETRIES,
+                VERIFY,
+                Read(0x40, &[2, 0x28]),
+                IDLE,
+                RETRIES,
+                VERIFY,
+                LOW,
+                SEND,
+                Read(0x3e, &[4, 0, 3, 8, 0x10]),
+                RX,
+                ACK,
+                CRC,
+            ])
+            .into_device(),
+            Host {
+                measured: Some(true),
+                ..Host::default()
+            },
+        );
+        port.wait_for_vbus().await;
+        assert!(matches!(
+            port.transmit(MESSAGE).await,
+            Err(DriverTxError::Deferred)
+        ));
+        port.transmit(MESSAGE).await.unwrap();
+        assert!(port.into_parts().0.into_inner().0.is_empty());
+
+        let mut port = Sink::new(
+            session(&[IDLE, RETRIES, VERIFY, ALLOW]).into_device(),
+            Host {
+                measured: Some(false),
+                ..Host::default()
+            },
+        );
+        assert!(matches!(
+            port.transmit(MESSAGE).await,
+            Err(DriverTxError::Deferred)
+        ));
+    });
+}
+
+#[test]
+fn collision_keeps_incoming_sop_and_reconciles_only_the_tx_fifo() {
+    run(async {
+        // DS Tables 22, 38–39; PD §7.3. Collision precedes RX completion.
+        let mut port = sink(&[
+            IDLE,
+            RETRIES,
+            VERIFY,
+            ALLOW,
+            SEND,
+            Read(0x3e, &[0, 0, 0xc3, 0x20, 2]),
+            COMPLETE,
+            Read(0x40, &[0x83, 0]),
+            ACCEPT,
+            ACCEPT_CRC,
+            Read(6, &[4]),
+            Write(&[6, 0x44]),
+            ALLOW,
+        ]);
+        assert!(matches!(
+            port.transmit(MESSAGE).await,
+            Err(DriverTxError::Discarded)
+        ));
+        assert!(!port.halted());
+        assert_eq!(port.take_flags()[2], 0x12);
+        let mut buf = [0; 2];
+        assert_eq!(port.receive(&mut buf).await.unwrap(), 2);
+        assert_eq!(buf, [0x83, 1]);
+        assert!(port.into_parts().0.into_inner().0.is_empty());
     });
 }
 

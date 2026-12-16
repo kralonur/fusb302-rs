@@ -169,6 +169,8 @@ impl<B: I2c> Fusb302<B> {
     /// Replace and verify SWITCHES1. A TX pin must match the selected CC
     /// and must not carry VCONN. Off disconnects TX without changing Rd/Rp.
     /// Before enabling, configure power, SOP filters and retry settings.
+    /// Automatic GoodCRC requires CONTROL0.AUTO_PRE clear as well as
+    /// SWITCHES1.AUTO_CRC set (DS p. 11, Tables 19 and 22).
     pub async fn set_transmitter(&mut self, mode: Transmitter) -> Result<(), RouteError<B::Error>> {
         // DS Table 19: SPECREV=01; 10 and 11 are "Do Not Use". PD §6.1.3
         // permits GoodCRC revision 01 for received PD 3.x as well as 2.0.
@@ -195,6 +197,18 @@ impl<B: I2c> Fusb302<B> {
         if let Some(pin) = pin {
             self.check_tx_pin(pin).await?;
             value |= pin as u8;
+        }
+        if roles & AUTO_CRC != 0 {
+            // DS p. 11, Table 22: AUTO_PRE would start a preamble
+            // instead of letting the controller complete a GoodCRC.
+            const AUTO_PRE: u8 = 1 << 1;
+            let [control] = self
+                .read(register::CONTROL0)
+                .await
+                .map_err(RouteError::Bus)?;
+            if control & AUTO_PRE != 0 {
+                return Err(RouteError::AutoPreamble);
+            }
         }
         self.write_checked(register::SWITCHES1, value, VALID).await
     }

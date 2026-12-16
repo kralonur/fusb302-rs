@@ -22,6 +22,7 @@ pub struct Control0 {
     /// Mask all interrupts to the host, regardless of individual masks.
     pub interrupt_mask: bool,
     /// Start the preamble automatically after receiving a valid packet.
+    /// Keep clear whenever AUTO_CRC is enabled (DS p. 11, Table 22).
     pub auto_preamble: bool,
 }
 
@@ -171,7 +172,7 @@ impl<B: I2c> Fusb302<B> {
 
     /// Replace CONTROL2, including the toggle enable bit.
     /// Stop an existing toggle before restarting. Before enabling, configure
-    /// pull-up current and masks, then consume stale events (DS Table 4).
+    /// pull-up current and masks, then consume stale events (DS “Toggle Functionality”, Table 4).
     pub async fn set_control2(&mut self, settings: Control2) -> Result<(), RouteError<B::Error>> {
         if settings.toggle {
             self.check_toggle_route().await?;
@@ -191,6 +192,28 @@ impl<B: I2c> Fusb302<B> {
     pub async fn control3_matches(&mut self, settings: Control3) -> Result<bool, B::Error> {
         let [actual] = self.read(register::CONTROL3).await?;
         Ok(actual & CONTROL3_SETTINGS == settings.bits())
+    }
+
+    /// Enable automatic RX discard after GoodCRC, or explicitly clear it
+    /// after tester Hard Reset (FUSB302B/D Rev. 5 p. 12, Table 25). Requires
+    /// exclusive, supervised ownership; configure AUTO_CRC with AUTO_PRE
+    /// clear separately (DS p. 11).
+    /// Preserves retry settings. Returns false on unsafe entry or failed
+    /// readback; assume unknown state after any failure or cancellation.
+    /// Disabling also clears automatic resets, never sends a reset.
+    pub async fn set_bist_test_data(&mut self, enabled: bool) -> Result<bool, B::Error> {
+        const RETRY: u8 = 0x07;
+        const BIST_TMODE: u8 = 1 << 5;
+        const SEND_HARD_RESET: u8 = 1 << 6;
+        let [current] = self.read(register::CONTROL3).await?;
+        let defined = CONTROL3_SETTINGS | SEND_HARD_RESET;
+        if enabled && current & defined & !RETRY != 0 {
+            return Ok(false);
+        }
+        let target = (current & RETRY) | if enabled { BIST_TMODE } else { 0 };
+        self.write(register::CONTROL3, target).await?;
+        let [actual] = self.read(register::CONTROL3).await?;
+        Ok(actual & defined == target)
     }
 
     // Keep only R/W fields. Never echo reserved or self-clearing bits.

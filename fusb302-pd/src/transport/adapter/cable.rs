@@ -1,7 +1,8 @@
-//! One exclusive SOP′ handoff. Never negotiate roles or switch VCONN here.
+//! Exclusive cable handoffs. Never negotiate roles or switch VCONN here.
 
 use super::{
-    Access, Error, GatedBus, MAX_FRAME_BYTES, Platform, Sink, Sop, Start, Tx, fault, identity, tx,
+    Access, CableQuery, CableReply, Error, GatedBus, MAX_FRAME_BYTES, Platform, Sink, Sop, Start,
+    Tx, fault, identity, tx,
 };
 use crate::transport::{ID, State};
 use fusb302_driver::{
@@ -59,6 +60,103 @@ fn rx_error<E>(e: Error<E>) -> DriverRxError {
     }
 }
 
+// PD §§7.32.1–3, Table 7.11: independent three-bit counters and duplicate
+// detection for each SOP*. A received ID need not equal our transmit ID.
+#[derive(Clone, Copy, Default)]
+struct Ids {
+    next: u8,
+    last: Option<u8>,
+}
+
+#[derive(Default)]
+pub(super) enum Discovery {
+    #[default]
+    New,
+    Identified(Link),
+    // Never reconstruct cable counters after an uncertain exchange.
+    Closed,
+}
+
+pub(super) struct Link {
+    start: CableStart,
+    primary: Ids,
+    secondary: Option<Ids>,
+    revision: u8,
+    svdm: u32,
+    active: bool,
+    second: bool,
+    svids: [u16; 12],
+    more: bool,
+    busy_ms: Option<u64>,
+}
+
+impl Link {
+    fn new(start: CableStart, primary: Ids, report: &CableReport) -> Self {
+        // PD Tables 6.33–34, 6.36, 6.43; PD2 Tables 6-19, 6-23.
+        // Bit 3 of a *passive* VDO is not SOP″ Controller Present.
+        let [vdm, id, _, _, cable, ..] = report.objects;
+        let active = (id >> 27) & 7 == 4;
+        let modal = id & (1 << 26) != 0;
+        // PD §8.5.1: continue at the common structured version. Reserved
+        // major codes decode as 2.x; 1.0 has no minor field.
+        let svdm = if vdm & (3 << 13) == 0 {
+            0
+        } else {
+            (1 << 13) | (vdm & (1 << 11))
+        };
+        Self {
+            start,
+            primary,
+            secondary: None,
+            revision: report.revision,
+            svdm,
+            active,
+            second: active && cable & (1 << 3) != 0,
+            svids: [0; 12],
+            more: modal,
+            busy_ms: None,
+        }
+    }
+
+    // PD Table 7.5, §§7.15, 8.6.2, 8.7.1.2. No discovery on SOP″.
+    fn supports(&self, query: CableQuery) -> bool {
+        match query {
+            CableQuery::Svids => self.more,
+            CableQuery::Modes(id) => id != 0 && self.svids.contains(&id),
+            CableQuery::Revision => self.revision == 2 && self.active,
+            CableQuery::SecondStatus => self.revision == 2 && self.second,
+            // PD §6.3.18: passive plugs may also support Get_Status.
+            CableQuery::Status | CableQuery::Manufacturer => self.revision == 2,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Handoff {
+    start: CableStart,
+    query: Option<CableQuery>,
+}
+
+impl Handoff {
+    fn allowed(self, platform: &impl Platform) -> bool {
+        platform.cable_ready() == Some(self.start)
+            && self.query.is_none_or(|q| platform.allow_cable_query(q))
+    }
+
+    fn second(self) -> bool {
+        self.query == Some(CableQuery::SecondStatus)
+    }
+}
+
+// PD2 Table 6-32: maximum tVDMSenderResponse, in milliseconds.
+const PD2_VDM_MS: u64 = 30;
+
+enum Outcome<T> {
+    Deferred,
+    Timeout,
+    Reply(T),
+}
+
 impl<B: GatedBus, P: Platform> Sink<B, P> {
     pub(super) async fn discover(
         &mut self,
@@ -74,29 +172,218 @@ impl<B: GatedBus, P: Platform> Sink<B, P> {
             last_rx_id,
         };
         // PD Table 6.2: SOP MessageIDs are three bits, never SOP′ IDs.
-        if next_tx_id > 7 || last_rx_id.is_some_and(|id| id > 7) || self.cable_sent {
+        if next_tx_id > 7
+            || last_rx_id.is_some_and(|id| id > 7)
+            || !matches!(self.cable, Discovery::New)
+        {
             return Err(Discarded);
         }
         if self.inbox[0].is_some() {
             return Ok(report);
         }
-        let start = self.platform.cable_ready().ok_or(Discarded)?;
-        // Covers cancellation even while Transport itself is idle (e.g.
-        // between an acknowledged request and the response).
+        let handoff = Handoff {
+            start: self.platform.cable_ready().ok_or(Discarded)?,
+            query: None,
+        };
         self.cable_active = true;
-        if let Err(error) = self.inspect(start, &mut report).await {
+        let result = self.inspect(handoff, &mut report).await;
+        self.finish_handoff(result)?;
+        Ok(report)
+    }
+
+    fn finish_handoff<T>(&mut self, result: Result<T, DriverRxError>) -> Result<T, DriverRxError> {
+        if result.is_err() {
             self.stop();
-            return Err(error);
         }
         self.cable_active = false;
-        Ok(report)
+        result
     }
 
     async fn inspect(
         &mut self,
-        start: CableStart,
+        handoff: Handoff,
         report: &mut CableReport,
     ) -> Result<(), DriverRxError> {
+        if !self.open(handoff).await? {
+            return Ok(());
+        }
+        let mut ids = Ids::default();
+        let revision = if handoff.start == CableStart::AfterVconnSwap {
+            let Some(rev) = self.synchronize(handoff, &mut ids).await? else {
+                return self.restore(handoff, 2).await;
+            };
+            rev
+        } else {
+            2
+        };
+        let message = identity::request(revision, ids.next);
+        // PD Table 7.9; PD2 Table 6-32 limits tVDMSenderResponse to 30 ms.
+        let timeout = if revision == 1 {
+            PD2_VDM_MS
+        } else {
+            VDM_RESPONSE_MS
+        };
+        let reply = self
+            .exchange(handoff, &mut ids, &message, timeout, |frame| {
+                identity::response(frame, report.next_tx_id, report.last_rx_id)
+                    .filter(|r| r.revision <= revision)
+            })
+            .await?;
+        match reply {
+            Outcome::Reply(answer) => {
+                *report = answer;
+                self.cable = if report.status == CableStatus::Identity {
+                    Discovery::Identified(Link::new(handoff.start, ids, report))
+                } else {
+                    Discovery::Closed
+                };
+            }
+            Outcome::Deferred if ids.next == 0 => {}
+            _ => {
+                self.cable = Discovery::Closed;
+                report.status = CableStatus::Timeout;
+            }
+        }
+        self.restore(handoff, revision).await
+    }
+
+    /// Issue one explicitly authorized query after a successful
+    /// `Driver::discover_cable`. No automatic retries or mode entry.
+    /// Query modes for a nonzero SVID on the most recent page before moving
+    /// to the next one. Continue while `more` is true (PD §§8.6.2–3).
+    /// A lost GoodCRC can cause a repeated page (§8.6.2.1). Deduplicate
+    /// and bound retries in policy. Do not retry a NAK (§8.6, Table 8.1).
+    ///
+    /// `Deferred` means no query was sent (a required SOP″ synchronization
+    /// may have succeeded). A timeout retires cable access for this session.
+    /// Unsupported requests are rejected before I/O. A failed or cancelled
+    /// handoff requires supervision; filters may still be enabled.
+    pub async fn query_cable(&mut self, query: CableQuery) -> Result<CableReply, DriverRxError> {
+        self.bist_request = None;
+        if self.halted() {
+            self.stop();
+            return Err(Discarded);
+        }
+        let Discovery::Identified(link) = &self.cable else {
+            return Err(Discarded);
+        };
+        let handoff = Handoff {
+            start: link.start,
+            query: Some(query),
+        };
+        if !link.supports(query) || !handoff.allowed(&self.platform) {
+            return Err(Discarded);
+        }
+        // PD §7.31.11.4, Table 7.9; PD2 Table 6-32. Conservatively
+        // hold all cable queries for tVDMBusy, not just the same command.
+        const BUSY_MS: u64 = 50;
+        if self.inbox[0].is_some()
+            || link
+                .busy_ms
+                .is_some_and(|t| self.platform.now_ms().saturating_sub(t) < BUSY_MS)
+        {
+            return Ok(CableReply::Deferred);
+        }
+        self.cable_active = true;
+        let result = self.follow_up(handoff, query).await;
+        self.finish_handoff(result)
+    }
+
+    async fn follow_up(
+        &mut self,
+        handoff: Handoff,
+        query: CableQuery,
+    ) -> Result<CableReply, DriverRxError> {
+        if !self.open(handoff).await? {
+            return Ok(CableReply::Deferred);
+        }
+        let Discovery::Identified(mut link) = core::mem::take(&mut self.cable) else {
+            return Err(Discarded);
+        };
+        let revision = link.revision;
+        let ids = if handoff.second() {
+            if link.secondary.is_none() && handoff.start == CableStart::AfterVconnSwap {
+                let mut ids = Ids::default();
+                match self.synchronize(handoff, &mut ids).await? {
+                    Some(rev) if rev == revision => link.secondary = Some(ids),
+                    Some(_) => return Err(Discarded), // Same revision on both plugs (§6.1.3.2).
+                    None => {
+                        self.cable = Discovery::Identified(link);
+                        self.restore(handoff, revision).await?;
+                        return Ok(CableReply::Deferred);
+                    }
+                }
+            }
+            link.secondary.get_or_insert_default()
+        } else {
+            &mut link.primary
+        };
+        let (message, len) = query.request(revision, ids.next, link.svdm);
+        let timeout = if revision == 1 {
+            PD2_VDM_MS
+        } else {
+            query.timeout_ms()
+        };
+        let outcome = self
+            .exchange(handoff, ids, &message[..len], timeout, |frame| {
+                query.parse(frame, revision, link.svdm)
+            })
+            .await?;
+        self.restore(handoff, revision).await?;
+        let reply = match outcome {
+            Outcome::Deferred => CableReply::Deferred,
+            Outcome::Timeout => {
+                self.cable = Discovery::Closed;
+                return Ok(CableReply::Timeout);
+            }
+            Outcome::Reply(reply) => reply,
+        };
+        match reply {
+            CableReply::Svids { ids, more, .. } => {
+                link.svids = ids;
+                link.more = more;
+            }
+            CableReply::Nak => match query {
+                CableQuery::Svids => link.more = false,
+                // PD §8.6: don't repeat a rejected command for this SVID.
+                CableQuery::Modes(svid) => {
+                    for id in &mut link.svids {
+                        if *id == svid {
+                            *id = 0;
+                        }
+                    }
+                }
+                _ => {}
+            },
+            CableReply::Busy => link.busy_ms = Some(self.platform.now_ms()),
+            _ => {}
+        }
+        self.cable = Discovery::Identified(link);
+        Ok(reply)
+    }
+
+    // PD §§6.1.3.2, 7.1.1, 9.2.26.2.3: after a VCONN swap synchronize
+    // each addressed plug independently. Never probe past a failed reset.
+    async fn synchronize(
+        &mut self,
+        handoff: Handoff,
+        ids: &mut Ids,
+    ) -> Result<Option<u8>, DriverRxError> {
+        const RESET: [u8; 2] = [0x8d, 0]; // PD Tables 6.2, 6.4: PD3 Soft_Reset, ID 0.
+        match self
+            .exchange(handoff, ids, &RESET, SENDER_RESPONSE_MS, |frame| {
+                let h = frame.header();
+                (h & 0xff1f == 0x0103).then_some(((h >> 6) as u8 & 3).max(1))
+            })
+            .await?
+        {
+            Outcome::Reply(revision) => Ok(Some(revision)),
+            Outcome::Deferred => Ok(None),
+            Outcome::Timeout => Err(Discarded),
+        }
+    }
+
+    async fn open(&mut self, handoff: Handoff) -> Result<bool, DriverRxError> {
         let snapshot = self
             .transport
             .device
@@ -107,48 +394,19 @@ impl<B: GatedBus, P: Platform> Sink<B, P> {
             return Err(Discarded);
         }
         if !Access::StartPd3Contract.allowed(snapshot.status) {
-            return Ok(());
+            return Ok(false);
         }
-        self.filter(true).await?;
-        // PD §§6.1.3.2, 7.7, 7.32: start at PD3 ID 0. After Soft_Reset
-        // and Accept both cable counters advance to 1, independently of SOP.
-        let mut revision = 2;
-        if start == CableStart::AfterVconnSwap {
-            // PD Tables 6.2, 6.4: port, PD3, Soft_Reset, no objects.
-            const RESET: [u8; 2] = [0x8d, 0];
-            if let Some(rev) = self
-                .exchange(start, &RESET, SENDER_RESPONSE_MS, |frame| {
-                    // Accept, ID 0, from the plug. Ignore reserved bit 5.
-                    let h = frame.header();
-                    (h & 0xff1f == 0x0103).then_some(((h >> 6) as u8 & 3).max(1))
-                })
-                .await?
-            {
-                revision = rev;
-            } else if self.cable_sent {
-                // Failure to synchronize requires policy recovery, not a
-                // speculative Discover Identity (PD §9.2.26.2.3).
-                return Err(Discarded);
-            }
-        }
-        if start == CableStart::Fresh || self.cable_sent {
-            let id = u8::from(start == CableStart::AfterVconnSwap);
-            let message = identity::request(revision, id);
-            let answer = self
-                .exchange(start, &message, VDM_RESPONSE_MS, |frame| {
-                    identity::response(frame, report.next_tx_id, report.last_rx_id)
-                        .filter(|r| r.revision <= revision)
-                })
-                .await?;
-            if let Some(reply) = answer {
-                *report = reply;
-            } else if self.cable_sent {
-                // No identity obtained. A partner interruption is NOT proof
-                // that nothing went on the wire. Never automatically retry.
-                report.status = CableStatus::Timeout;
-            }
-        }
-        self.filter(false).await?;
+        self.filter(Control1 {
+            sop_prime: !handoff.second(),
+            sop_double_prime: handoff.second(),
+            ..Control1::default()
+        })
+        .await?;
+        Ok(true)
+    }
+
+    async fn restore(&mut self, handoff: Handoff, revision: u8) -> Result<(), DriverRxError> {
+        self.filter(Control1::default()).await?;
         if revision == 1 {
             self.transport
                 .device
@@ -162,18 +420,15 @@ impl<B: GatedBus, P: Platform> Sink<B, P> {
             .control3_matches(NORMAL)
             .await
             .map_err(|_| Discarded)?
-            || self.platform.cable_ready() != Some(start)
+            || !handoff.allowed(&self.platform)
         {
             return Err(Discarded);
         }
         Ok(())
     }
 
-    async fn filter(&mut self, enabled: bool) -> Result<(), DriverRxError> {
-        let settings = Control1 {
-            sop_prime: enabled,
-            ..Control1::default()
-        };
+    // DS Table 23: never enable both plugs or a debug address.
+    async fn filter(&mut self, settings: Control1) -> Result<(), DriverRxError> {
         let device = &mut self.transport.device;
         device.set_control1(settings).await.map_err(|_| Discarded)?;
         if !device
@@ -188,36 +443,47 @@ impl<B: GatedBus, P: Platform> Sink<B, P> {
 
     async fn exchange<T>(
         &mut self,
-        start: CableStart,
+        handoff: Handoff,
+        ids: &mut Ids,
         message: &[u8],
         timeout_ms: u64,
         parse: impl Fn(crate::Frame<'_>) -> Option<T>,
-    ) -> Result<Option<T>, DriverRxError> {
-        if self.platform.cable_ready() != Some(start) {
+    ) -> Result<Outcome<T>, DriverRxError> {
+        if !handoff.allowed(&self.platform) {
             return Err(Discarded);
         }
-        // PD §§7.2, 7.13: *both* AMS starts require live SinkTxOK, even
-        // when the cable negotiated PD2 under the PD3 partner contract.
+        // PD §§7.2, 7.13, 7.31.12.3: every AMS start requires live SinkTxOK.
+        // A PD3 port pair must not add tCableMessage even for a PD2 plug.
+        let (tx_sop, rx_sop) = if handoff.second() {
+            (tx::Sop::CableDoublePrime, Sop::CableDoublePrime)
+        } else {
+            (tx::Sop::Cable, Sop::Cable)
+        };
         let sent = self
             .transport
-            .start(tx::Sop::Cable, message, Access::StartPd3Contract, || {
-                self.platform.now_ms()
-            })
+            .start_with_vbus(
+                tx_sop,
+                message,
+                Access::StartPd3Contract,
+                || self.platform.now_ms(),
+                // Recheck independent authorization after any bus contention.
+                // The cable path still requires a fixed 5 V supply and VBUSOK.
+                |s| s.status0 & status0::VBUSOK != 0 && handoff.allowed(&self.platform),
+            )
             .await
             .map_err(rx_error)?;
         if sent == Start::Deferred {
-            return Ok(None);
+            return Ok(Outcome::Deferred);
         }
-        self.cable_sent = true;
-        // The only query with a nonzero TX ID follows the plug's ID 0
-        // Accept. Ignore a retransmission of that Accept (PD §7.32.3).
-        let after_accept = message[1] & (ID >> 8) as u8 != 0;
+        // PD §§7.32.2–3: spend the ID on submission. A failure after
+        // this point retires the link; no reuse of an uncertain ID.
+        ids.next = (ids.next + 1) & 7;
         // PD §§7.31.2, 7.31.11.1: time from the matching GoodCRC,
         // not the potentially later I_TXSENT confirmation.
         let mut ack = None;
         let mut reply = None;
         loop {
-            if self.platform.cable_ready() != Some(start) {
+            if !handoff.allowed(&self.platform) {
                 return Err(Discarded);
             }
             let mut buffer = [0; MAX_FRAME_BYTES];
@@ -235,9 +501,14 @@ impl<B: GatedBus, P: Platform> Sink<B, P> {
                     // PD §7.3: queue SOP untouched. Resolve any already
                     // submitted TX before returning ownership to policy.
                     self.enqueue(frame)?;
-                } else if frame.sop() != Sop::Cable || frame.header() & (1 << 8) == 0 {
+                } else if frame.sop() != rx_sop
+                    || frame.header() & (1 << 8) == 0
+                    // PD Table 7.5, §7.32.3: only the port initiates a
+                    // cable Soft_Reset. Never drop it as a duplicate ID 0.
+                    || crate::transport::soft_reset(frame.header())
+                {
                     return Err(Discarded);
-                } else if reply.is_none() && !(after_accept && frame.header() & ID == 0) {
+                } else if ids.last != Some(((frame.header() & ID) >> 9) as u8) {
                     // The ACK must precede a response in the FIFO even if
                     // I_TXSENT is late. Never accept a stale pre-ACK reply.
                     if ack.is_none()
@@ -246,6 +517,10 @@ impl<B: GatedBus, P: Platform> Sink<B, P> {
                     {
                         return Err(Discarded);
                     }
+                    if reply.is_some() {
+                        return Err(Discarded);
+                    }
+                    ids.last = Some(((frame.header() & ID) >> 9) as u8);
                     reply = Some(parse(frame).ok_or(Discarded)?);
                 }
             }
@@ -254,17 +529,19 @@ impl<B: GatedBus, P: Platform> Sink<B, P> {
                 // After successful synchronization a lost transmission
                 // requires policy recovery (PD §9.2.26.2.3), unlike an
                 // unacknowledged first identity probe (§8.6.1.2.1).
-                Tx::NotAcknowledged if after_accept => return Err(Discarded),
-                Tx::NotAcknowledged => return Ok(None),
-                _ if self.inbox[0].is_some() => return Ok(None),
+                Tx::NotAcknowledged if handoff.query.is_some() || ids.last.is_some() => {
+                    return Err(Discarded);
+                }
+                Tx::NotAcknowledged => return Ok(Outcome::Timeout),
+                _ if self.inbox[0].is_some() => return Ok(Outcome::Timeout),
                 Tx::Interrupted => return Err(Discarded),
                 _ => {
                     let elapsed = now.saturating_sub(ack.ok_or(Discarded)?);
                     if elapsed > timeout_ms {
-                        return Ok(None);
+                        return Ok(Outcome::Timeout);
                     }
                     if reply.is_some() || elapsed == timeout_ms {
-                        return Ok(reply);
+                        return Ok(reply.map_or(Outcome::Timeout, Outcome::Reply));
                     }
                 }
             }

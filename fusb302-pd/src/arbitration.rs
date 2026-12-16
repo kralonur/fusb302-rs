@@ -27,11 +27,15 @@ impl Access {
     /// Waiting longer never converts SinkTxNG into permission (PD §7.2).
     #[must_use]
     pub fn allowed(self, status: Status) -> bool {
+        self.allowed_with_vbus(status, status.status0 & status0::VBUSOK != 0)
+    }
+
+    pub(crate) fn allowed_with_vbus(self, status: Status, present: bool) -> bool {
         let empty = status1::RX_EMPTY | status1::TX_EMPTY;
         let blocked = status1::RX_FULL | status1::TX_FULL | status1::OCP | status1::OVRTEMP;
         if status.status1 & (empty | blocked) != empty
-            || status.status0 & (status0::VBUSOK | status0::ACTIVITY | status0::ALERT)
-                != status0::VBUSOK
+            || !present
+            || status.status0 & (status0::ACTIVITY | status0::ALERT) != 0
         {
             return false;
         }

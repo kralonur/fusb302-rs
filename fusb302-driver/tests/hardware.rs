@@ -171,6 +171,26 @@ fn commands_do_not_replay_tx_start_or_preserve_stale_retry_bits() {
 }
 
 #[test]
+fn automatic_preamble_prevents_enabling_hardware_goodcrc() {
+    run(async {
+        let mut bus = Bus::new();
+        bus.regs[2] = 0x05; // CC1 Rd + measurement.
+        bus.regs[6] = 2; // DS p. 11, Table 22: AUTO_PRE.
+        let mut chip = Fusb302::new(&mut bus, Address::B);
+        assert!(matches!(
+            chip.set_transmitter(Transmitter::AutoGoodCrc {
+                pin: Cc::Cc1,
+                power: PowerRole::Sink,
+                data: DataRole::Ufp,
+            })
+            .await,
+            Err(RouteError::AutoPreamble)
+        ));
+        assert!(bus.writes.is_empty());
+    });
+}
+
+#[test]
 fn goodcrc_revision_and_cable_tx_are_independent_of_the_pd_header() {
     run(async {
         let mut bus = Bus::new();

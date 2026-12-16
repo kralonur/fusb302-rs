@@ -54,24 +54,30 @@ impl SinkAttach {
             return self.observe_vbus(vbus);
         }
 
-        // TC §4.5.2.2.4.2: hide brief apparent opens from PD signaling,
-        // but never complete attachment on an open or unreliable sample.
+        // PD 3.2 v1.2 §7.31.3.1, Table 7.9: Source_Capabilities may recur
+        // every 100 ms, sooner than our tCCDebounce. TC §4.5.2.2.4.2:
+        // signaling can look open. Bound both by the same tPDDebounce
+        // window from the last quiet Rp, never from the last busy scan.
         let previous = self.waiting.take().filter(|w| {
             now_ms >= w.last_scan
                 && now_ms - w.last_scan <= MAX_SCAN_MS
                 && now_ms - w.last_rp < PD_MS
         });
-        let pin = match [rp(pair[0], Cc::Cc1), rp(pair[1], Cc::Cc2)] {
-            [Some(true), Some(false)] => Cc::Cc1,
-            [Some(false), Some(true)] => Cc::Cc2,
-            [Some(false), Some(false)] => {
+        use State::{Activity, Open, Rp};
+        let states = [state(pair[0], Cc::Cc1), state(pair[1], Cc::Cc2)];
+        let pin = match (states, previous.as_ref().map(|w| w.pin)) {
+            ([Rp, Open], _) => Cc::Cc1,
+            ([Open, Rp], _) => Cc::Cc2,
+            ([Open, Open], _)
+            | ([Activity, Open], Some(Cc::Cc1))
+            | ([Open, Activity], Some(Cc::Cc2)) => {
                 if let Some(mut wait) = previous {
                     wait.last_scan = now_ms;
                     self.waiting = Some(wait);
                 }
                 return None;
             }
-            // Both Rp (possible debug accessory), activity or malformed scan.
+            // Both Rp (possible debug accessory), other-pin activity or malformed scan.
             _ => return None,
         };
 
@@ -104,14 +110,26 @@ impl SinkAttach {
     }
 }
 
-// DS Table 37: only idle, selected CC measurements have usable BC_LVL.
-fn rp(sample: Measurement, expected: Cc) -> Option<bool> {
+enum State {
+    Open,
+    Rp,
+    Activity,
+    Invalid,
+}
+
+// DS Table 37: ACTIVITY indicates transitions, not Rp. BC_LVL is
+// usable only on the selected CC pin with no signaling activity.
+fn state(sample: Measurement, expected: Cc) -> State {
     match sample {
         Measurement::Cc {
             pin,
             level,
             above_threshold: false,
-        } if pin == expected => Some(level != Level::BelowDefault),
-        _ => None,
+        } if pin == expected => match level {
+            Level::BelowDefault => State::Open,
+            _ => State::Rp,
+        },
+        Measurement::Activity(pin) if pin == expected => State::Activity,
+        _ => State::Invalid,
     }
 }

@@ -9,24 +9,30 @@ an allocator, a specific executor or a board support package.
 | [fusb302-pd](fusb302-pd/) | Fixed-sink attachment, passive capture, CRC-checked framing and a gated `usbpd-traits` sink adapter |
 
 The PD transport handles one packet at a time, including individual extended
-chunks. The application supplies an exclusive I²C transmit gate. MessageID
+chunks. The application supplies an exclusive I²C transmit gate. SOP MessageID
 allocation, chunk reassembly, contract negotiation, power-path limits and
 role authorization belong to the application or its PD stack.
 
 For a passive tap use `sniffer::Sniffer`, not a sink with software TX disabled:
 an active controller may acknowledge packets autonomously. The sink adapter
 targets the [maintained trait fork](https://github.com/kralonur/usbpd/tree/7691208b68055c378230a7a231131a1709a0e2f8/usbpd-traits),
-not the registry crate of the same version. Its optional SOP′ Discover
-Identity and BIST Carrier Mode operations require positive platform
-authorization; neither is enabled by default.
+not the registry crate of the same version. Cable queries and BIST require
+explicit platform authorization. Discovery uses SOP′ only; SOP″ is for a
+second active controller's Status, not another discovery pass (PD Table 7.5,
+§8.7.1.2). The adapter supports Carrier Mode and Test Data, not shared
+capacity policy (PD §§6.4.3, 9.2.26.4).
 
 Source comments cite **DS** for [onsemi FUSB302B/D, Rev. 5 (August 2021)](https://www.onsemi.com/download/data-sheet/pdf/fusb302b-d.pdf)
-and **PD** for USB Power Delivery R3.2 V1.2 (August 2026). **TC** refers to
-USB Type-C Release 2.5 (March 2026). DS Tables 7–8
+and **PD** for USB Power Delivery R3.2 V1.2 (August 2026). **PD2** refers
+to USB Power Delivery R2.0 V1.3. **TC** refers to
+[USB Type-C Release 2.5](https://www.usb.org/document-library/usb-type-cr-cable-and-connector-specification-release-25)
+(March 2026). Use these editions for section and table numbers. DS Tables 7–8
 specify 4–21 V operation at the VBUS pin. The 28 V absolute maximum is
 not an operating rating.
 
 Run `bash tools/check-rust.sh` with stable Rust, rustfmt, Clippy and the
-`thumbv7em-none-eabihf` target. The checks do not exercise hardware.
+`thumbv7em-none-eabihf` target. The checks use simulated buses. See the
+[hardware validation checklist](fusb302-pd/README.md#hardware-validation)
+before relying on timing, electrical behavior or automatic responses.
 
 Licensed under either [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE).

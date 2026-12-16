@@ -1,9 +1,14 @@
-//! One-shot SOP BIST Carrier Mode (PD §§5.4.1, 9.2.26.4.1.1).
+//! One-shot SOP BIST Carrier and Test Data modes (PD §§9.2.26.4.1–2).
 
 use super::{
-    DriverTxError, Error, GatedBus, Platform, Sink, State, fault, interrupta, pending, status0,
+    BistRequest, DriverTxError, Error, GatedBus, Platform, Sink, State, fault, interrupta, pending,
+    status0,
 };
-use fusb302_driver::{Reset, control::Control1, register::status1};
+use fusb302_driver::{
+    Reset,
+    control::Control1,
+    register::{interrupt, status1},
+};
 
 // PD §§7.31.6.1–2, Table 7.9: start within 300 ms of GoodCRC (the
 // platform must authorize a fresh request); tBISTContMode = 30/45/60 ms.
@@ -13,10 +18,9 @@ const MAX_MS: u64 = 60;
 
 impl<B: GatedBus, P: Platform> Sink<B, P> {
     pub(super) async fn carrier(&mut self) -> Result<(), DriverTxError> {
-        let request = self
-            .bist_request_ms
-            .take()
-            .ok_or(DriverTxError::Discarded)?;
+        let Some(BistRequest::Carrier(request)) = self.bist_request.take() else {
+            return Err(DriverTxError::Discarded);
+        };
         // Software observation is later than GoodCRC. Reject stale requests
         // here, but only the platform can bound the unobserved wire latency.
         let armed = self.platform.now_ms();
@@ -31,8 +35,10 @@ impl<B: GatedBus, P: Platform> Sink<B, P> {
         // No await before poisoning the session. Neither a dropped future nor
         // an uncertain I²C command may cancel the independent cutoff or retry.
         self.transport.state = State::Halted;
-        let result = self.run_carrier(request, armed).await;
-        self.stop();
+        let result = {
+            let guard = BistGuard(self);
+            guard.0.run_carrier(request, armed).await
+        };
         match result {
             Ok(()) => Ok(()),
             Err(Error::HardReset) => Err(DriverTxError::HardReset),
@@ -106,5 +112,109 @@ impl<B: GatedBus, P: Platform> Sink<B, P> {
         }
         self.platform.disarm_bist_cutoff();
         Ok(())
+    }
+
+    /// Opt in immediately after `Driver::receive` delivers a policy-approved
+    /// Test Data BDO. Not invoked by the trait. Returns `Ok` only after tester
+    /// Hard Reset and verified shutdown; transition the sink to default then.
+    /// No carrier timer applies (PD §§6.4.3.1, 7.31.6, 9.2.26.4.2.1).
+    ///
+    /// A refusal before arming performs no I/O. Once armed, *every* exit
+    /// ends this session. On error or cancellation the independent supervisor
+    /// stays armed: quiesce, clear and verify BIST_TMODE, recover and reconcile
+    /// policy before reuse. Inspect `take_flags` even on failed cleanup.
+    pub async fn bist_test_data(&mut self) -> Result<(), Error<B::Error>> {
+        if self.halted() {
+            return Err(Error::Halted);
+        }
+        let Some(BistRequest::TestData(observed)) = self.bist_request.take() else {
+            return Err(Error::NotQuiescent);
+        };
+        if self.inbox[0].is_some()
+            || self.transport.reset_pending
+            || !self.platform.arm_bist_test_data(observed)
+        {
+            return Err(Error::NotQuiescent);
+        }
+        self.transport.state = State::Halted;
+        let guard = BistGuard(self);
+        guard.0.run_test_data().await?;
+        guard.0.platform.disarm_bist_test_data();
+        Ok(())
+    }
+
+    async fn run_test_data(&mut self) -> Result<(), Error<B::Error>> {
+        let transport = &mut self.transport;
+        let snapshot = transport.device.snapshot().await.map_err(Error::Bus)?;
+        let [cc, tx] = snapshot.switches;
+        let [c0, c1, c2, c3] = snapshot.control;
+        // DS Tables 18–19, 22–25, 27: powered sink, active Rd, matched
+        // CC/TX, no VCONN, Rev 2.0 AUTO_CRC (either data role), SOP only,
+        // no toggle, automatic TX/reset or prior BIST.
+        if !matches!((cc, tx & 0xe7), (5 | 7, 0x25) | (10 | 11, 0x26))
+            || snapshot.power & 15 != 15
+            || c0 & 3 != 0
+            || c1 & 0x73 != 0
+            || c2 & 1 != 0
+            || c3 & 0x78 != 0
+            || fault(snapshot.status)
+            || snapshot.status.status0 & status0::VBUSOK == 0
+        {
+            return Err(Error::NotQuiescent);
+        }
+        let irq = transport.events(None).await?;
+        const EMPTY: u8 = status1::TX_EMPTY | status1::RX_EMPTY;
+        if transport.reset_pending
+            || irq.status.status1 & EMPTY != EMPTY
+            || irq.status.status0 & (status0::VBUSOK | status0::ACTIVITY) != status0::VBUSOK
+            || irq.main & interrupt::I_VBUSOK != 0
+            || !self.platform.bist_test_data_valid()
+        {
+            return Err(Error::NotQuiescent);
+        }
+        if !transport
+            .device
+            .set_bist_test_data(true)
+            .await
+            .map_err(Error::Bus)?
+        {
+            return Err(Error::RetryConfiguration);
+        }
+        // DS p. 12, Tables 25, 35–39: hardware returns GoodCRC and discards
+        // traffic. Even Soft_Reset is not a policy event here. Do not read
+        // FIFOs, send packets or impose a software test duration.
+        let result = loop {
+            let irq = match transport.events(None).await {
+                Err(Error::HardReset) => break Ok(()),
+                other => other?,
+            };
+            if irq.status.status0 & status0::VBUSOK == 0
+                || irq.main & interrupt::I_VBUSOK != 0
+                || !self.platform.bist_test_data_valid()
+            {
+                // VBUSOK is not a detach threshold. Abort on uncertainty;
+                // Type-C policy handles detach and Hard Reset exceptions.
+                break Err(Error::NotQuiescent);
+            }
+            self.platform.wait().await;
+        };
+        if !transport
+            .device
+            .set_bist_test_data(false)
+            .await
+            .map_err(Error::Bus)?
+        {
+            return Err(Error::RecoveryIncomplete);
+        }
+        result
+    }
+}
+
+// Also notify on future cancellation, without attempting async I/O in Drop.
+struct BistGuard<'a, B, P: Platform>(&'a mut Sink<B, P>);
+
+impl<B, P: Platform> Drop for BistGuard<'_, B, P> {
+    fn drop(&mut self) {
+        self.0.stop();
     }
 }

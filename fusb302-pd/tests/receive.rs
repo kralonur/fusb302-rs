@@ -202,6 +202,39 @@ fn full_packets_preserve_boundaries_and_check_every_byte() {
 }
 
 #[test]
+fn out_of_range_chunks_are_diagnosed_only_after_the_crc() {
+    // Table 6.48: request 10. CRC independently computed with zlib.crc32.
+    let mut bytes = [0xe0, 0x81, 0x90, 0, 0xd4, 0, 0, 0x22, 0xdc, 0xa8, 0x3f];
+    for len in 5..bytes.len() {
+        assert_eq!(decode(&bytes[..len]), Err(FrameError::Truncated));
+    }
+    assert_eq!(decode(&bytes), Err(FrameError::InvalidChunkNumber));
+    bytes[6] ^= 1;
+    assert_eq!(decode(&bytes), Err(FrameError::Crc));
+
+    let bus = Bus(&[
+        (0x40, &[0, 0]),
+        (0x43, &[0xe0, 0x81, 0x90]),
+        (0x43, &[0, 0xd4]),
+        (0x43, &[0, 0, 0x22, 0xdc, 0xa8, 0x3f]),
+        (0x40, &[0, 0]),
+        (0x43, &[0xdf, 0xc1, 0x00]),
+        (0x43, &[0xf0, 0xf4, 0x38, 0x93]),
+    ]);
+    let mut device = Fusb302::new(bus, Address::B11);
+    let mut buffer = [0; MAX_FRAME_BYTES];
+    assert!(matches!(
+        ready(read_frame(&mut device, &mut buffer)),
+        Err(ReadError::Frame(FrameError::InvalidChunkNumber))
+    ));
+    let frame = ready(read_frame(&mut device, &mut buffer))
+        .unwrap()
+        .unwrap();
+    assert_eq!(frame.sop(), Sop::Cable);
+    assert!(device.into_inner().0.is_empty());
+}
+
+#[test]
 fn malformed_headers_fail_before_tail_read() {
     for [lo, hi] in [
         [0, 0],
@@ -211,14 +244,25 @@ fn malformed_headers_fail_before_tail_read() {
         [26, 0x88],
         [5, 0x81],
         [1, 0x84],
-        [0, 0xd4],
+        [1, 0xd4], // Invalid request size even with number 10.
+        [0, 0xd0], // Empty data chunk.
+        [5, 0xd1], // More than MaxExtendedMsgLen.
+        [1, 0x50], // Unchunked: number must be zero.
     ] {
         assert_eq!(
             decode(&[0xe0, 0x81, 0x90, lo, hi]),
             Err(FrameError::InvalidExtended)
         );
     }
-    for [ndo, lo, hi] in [[0x80, 1, 0x80], [0x90, 29, 0x88], [0xa0, 0, 0x8c]] {
+    for [ndo, lo, hi] in [
+        [0x80, 1, 0x80],
+        [0x90, 29, 0x88],
+        [0xa0, 0, 0x8c],
+        [0x80, 0, 0xd4],
+        [0xa0, 0, 0xd4],
+        [0x90, 26, 0xd0],
+        [0xa0, 1, 0xf8],
+    ] {
         assert_eq!(
             decode(&[0xe0, 0x81, ndo, lo, hi]),
             Err(FrameError::InvalidLength)

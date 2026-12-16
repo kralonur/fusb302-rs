@@ -140,6 +140,8 @@ pub enum RouteError<E> {
     NotMeasuring,
     #[error("CC measurement, VCONN or TX routing conflicts with the requested pin")]
     WrongPin,
+    #[error("disable automatic preamble before enabling automatic GoodCRC")]
+    AutoPreamble,
     #[error("overcurrent or overtemperature reported")]
     Fault,
     #[error("register {register:#04x} readback did not match the requested settings")]

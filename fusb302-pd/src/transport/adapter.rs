@@ -3,8 +3,10 @@
 mod bist;
 mod cable;
 mod identity;
+mod query;
 
 pub use cable::CableStart;
+pub use query::{CableQuery, CableReply};
 
 use super::{Error, Start, State, Transport, Tx, fault};
 use crate::{
@@ -32,12 +34,30 @@ pub trait Platform {
     /// start a new exchange (PD §§7.2–7.3).
     fn access(&self, message: &[u8]) -> Access;
 
-    /// Authorize one SOP′ query only while Ready as the DFP and VCONN
+    /// Check VBUS at startup and inside the final SOP transmit gate.
+    /// The default requires controller VBUSOK (DS Tables 10, 37, 39). For
+    /// independent sensing or low PPS, use a current, contract-qualified
+    /// measurement (TC Table 4-3). Fail closed on stale or missing evidence;
+    /// never substitute a constant or block the bus lease with sensor I/O.
+    /// Does not replace continuous detach or fault supervision.
+    fn vbus_present(&self, status: fusb302_driver::Status) -> bool {
+        status.status0 & status0::VBUSOK != 0
+    }
+
+    /// Authorize cable access only while Ready as the DFP and VCONN
     /// Source under an explicit PD3 fixed 5 V contract. Check measured
     /// vSafe5V, stable VCONN and cable state (PD §§6.1.3, 7.13, 8.6.1.2.1).
-    /// Must remain valid throughout the handoff; monitored on each poll.
+    /// Must remain valid throughout each handoff. This and
+    /// [Self::allow_cable_query] run inside the bus gate too; never block.
     fn cable_ready(&self) -> Option<CableStart> {
         None
+    }
+
+    /// Separately authorize a follow-up on the same attachment and uninterrupted
+    /// VCONN tenure as discovery. Rechecked alongside [Self::cable_ready].
+    /// Revoke permanently on a role, power or cable change (PD §§6.1.3, 7.13).
+    fn allow_cable_query(&self, _query: CableQuery) -> bool {
+        false
     }
 
     /// Confirm Ready, fixed PDO 1 and measured vSafe5V, and arm an
@@ -51,6 +71,30 @@ pub trait Platform {
     /// Release the independent cutoff after verified carrier shutdown.
     fn disarm_bist_cutoff(&mut self) {}
 
+    /// Authorize the just-delivered, nonduplicate SOP request while
+    /// PE_SNK_Ready under an explicit fixed 5 V contract at measured vSafe5V.
+    /// Confirm its GoodCRC and timely handoff (before test traffic), and arm
+    /// independent supervision surviving cancellation, stalled I²C or loss of
+    /// this task. On failure reclaim and quiesce the port, clear and verify
+    /// BIST_TMODE before reuse; PD_RESET alone is not specified to clear it
+    /// (DS p. 12, Tables 25, 28). `observed_ms` is software observation,
+    /// not wire time.
+    fn arm_bist_test_data(&mut self, _observed_ms: u64) -> bool {
+        false
+    }
+
+    /// Continuously supervise attachment, measured vSafe5V and PD connection.
+    /// Latch any loss until recovery. This poll supplements, never replaces,
+    /// independent detach and Hard Reset handling. Meet tSinkDisconnect
+    /// (40 ms max where applicable; USB-C §4.5.2.2.5.2, Table 4-3).
+    fn bist_test_data_valid(&self) -> bool {
+        false
+    }
+
+    /// Release Test Data supervision only after received Hard Reset and
+    /// verified BIST_TMODE clear. Policy still owes Transition_to_default.
+    fn disarm_bist_test_data(&mut self) {}
+
     /// Notify the supervisor to stop this session and reclaim the controller.
     /// Must be idempotent. Also called on reuse after cancelled in-flight I/O.
     fn on_halt(&mut self);
@@ -63,12 +107,24 @@ struct Message {
     observed_ms: u64,
 }
 
+enum BistRequest {
+    Carrier(u64),
+    TestData(u64),
+}
+
 impl Message {
-    fn carrier_request(&self) -> bool {
-        // PD Tables 6.2, 6.5, 6.23: non-extended BIST, one object.
-        // Only the BDO's high nibble is significant (0101 = carrier).
+    fn bist_request(&self) -> Option<BistRequest> {
+        // PD Tables 6.2, 6.5, 6.23: non-extended SOP BIST, one BDO.
+        // B27:0 are reserved and SHALL be ignored by the receiver.
         let header = u16::from_le_bytes([self.bytes[0], self.bytes[1]]);
-        header & 0xf01f == 0x1003 && self.bytes[5] >> 4 == 0b0101
+        if header & 0xf01f != 0x1003 || self.len != HEADER_BYTES + OBJECT_BYTES {
+            return None;
+        }
+        match self.bytes[5] >> 4 {
+            0b0101 => Some(BistRequest::Carrier(self.observed_ms)),
+            0b1000 => Some(BistRequest::TestData(self.observed_ms)),
+            _ => None,
+        }
     }
 
     fn from_frame(frame: Frame<'_>, observed_ms: u64) -> Self {
@@ -96,24 +152,25 @@ pub struct Sink<B, P> {
     // Never overwrite an unconsumed frame.
     inbox: [Option<Message>; 2],
     ack_ms: Option<u64>,
-    bist_request_ms: Option<u64>,
+    bist_request: Option<BistRequest>,
     cable_active: bool,
-    cable_sent: bool,
+    cable: cable::Discovery,
 }
 
 impl<B, P: Platform> Sink<B, P> {
     /// Same prerequisites as [Transport::new]. Configure SOP only, sink
-    /// AUTO_CRC (DS Table 19), and a matching active CC/TX pin. The owner
-    /// must authorize any on-wire Hard Reset requested by the policy engine.
+    /// AUTO_CRC with AUTO_PRE clear (DS p. 11, Tables 19, 22), and a
+    /// matching active CC/TX pin. The owner must authorize any on-wire
+    /// Hard Reset requested by the policy engine.
     pub fn new(device: Fusb302<B>, platform: P) -> Self {
         Self {
             transport: Transport::new(device),
             platform,
             inbox: [None, None],
             ack_ms: None,
-            bist_request_ms: None,
+            bist_request: None,
             cable_active: false,
-            cable_sent: false,
+            cable: cable::Discovery::New,
         }
     }
 
@@ -197,16 +254,16 @@ impl<B: GatedBus, P: Platform> Driver for Sink<B, P> {
     }
 
     async fn wait_for_vbus(&mut self) {
-        self.bist_request_ms = None;
+        self.bist_request = None;
         self.require_ready().await;
         loop {
-            // Non-destructive level check only; VBUSOK is not vSafe5V
+            // Non-destructive level check only; presence is not vSafe5V
             // (DS Tables 10, 37, 39). Do not clear a pending Source_Capabilities.
             self.transport.state = State::Halted;
             match self.transport.device.status().await {
                 Ok(status) if !fault(status) => {
                     self.transport.state = State::Ready;
-                    if status.status0 & status0::VBUSOK != 0 {
+                    if self.platform.vbus_present(status) {
                         return;
                     }
                 }
@@ -220,7 +277,7 @@ impl<B: GatedBus, P: Platform> Driver for Sink<B, P> {
     }
 
     async fn receive(&mut self, buffer: &mut [u8]) -> Result<usize, DriverRxError> {
-        self.bist_request_ms = None;
+        self.bist_request = None;
         self.require_ready().await;
         loop {
             if let Some(message) = self.inbox[0].take() {
@@ -231,7 +288,7 @@ impl<B: GatedBus, P: Platform> Driver for Sink<B, P> {
                     .get_mut(..message.len)
                     .ok_or(DriverRxError::Discarded)?;
                 out.copy_from_slice(&message.bytes[..message.len]);
-                self.bist_request_ms = message.carrier_request().then_some(message.observed_ms);
+                self.bist_request = message.bist_request();
                 return Ok(out.len());
             }
             self.poll().await?;
@@ -242,7 +299,7 @@ impl<B: GatedBus, P: Platform> Driver for Sink<B, P> {
     }
 
     async fn transmit(&mut self, data: &[u8]) -> Result<(), DriverTxError> {
-        self.bist_request_ms = None;
+        self.bist_request = None;
         self.require_ready().await;
         let access = self.platform.access(data);
         let deferred = match access {
@@ -254,7 +311,13 @@ impl<B: GatedBus, P: Platform> Driver for Sink<B, P> {
         }
         match self
             .transport
-            .start(tx::Sop::Partner, data, access, || self.platform.now_ms())
+            .start_with_vbus(
+                tx::Sop::Partner,
+                data,
+                access,
+                || self.platform.now_ms(),
+                |s| self.platform.vbus_present(s),
+            )
             .await
         {
             Ok(Start::Submitted) => {}
@@ -270,7 +333,7 @@ impl<B: GatedBus, P: Platform> Driver for Sink<B, P> {
                 Ok(Tx::Waiting) => self.platform.wait().await,
                 Ok(Tx::NotAcknowledged) => return Err(DriverTxError::NotAcknowledged),
                 Err(DriverRxError::HardReset) => return Err(DriverTxError::HardReset),
-                // A Soft_Reset is queued for receive. Unlike Deferred, our
+                // A crossing SOP is queued for receive. Unlike Deferred, our
                 // interrupted packet may already have been on the wire.
                 Ok(Tx::Interrupted | Tx::Idle) | Err(DriverRxError::Discarded) => {
                     return Err(DriverTxError::Discarded);
@@ -284,7 +347,7 @@ impl<B: GatedBus, P: Platform> Driver for Sink<B, P> {
         next_tx_id: u8,
         last_rx_id: Option<u8>,
     ) -> Result<usbpd_traits::CableReport, DriverRxError> {
-        self.bist_request_ms = None;
+        self.bist_request = None;
         self.require_ready().await;
         self.discover(next_tx_id, last_rx_id).await
     }

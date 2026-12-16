@@ -33,12 +33,17 @@ fn requires_one_rp_for_cc_debounce_and_live_vbus() {
 #[test]
 fn wrong_pin_ambiguous_or_unreliable_scans_break_qualification() {
     let valid = scan(UsbDefault, BelowDefault);
+    let opposite = scan(BelowDefault, UsbDefault);
     for invalid in [
-        scan(BelowDefault, UsbDefault),
+        opposite,
         scan(A3, UsbDefault),
         [valid[0], valid[0]],
         [valid[1], valid[0]],
-        [Measurement::Activity(Cc1), valid[1]],
+        [Measurement::Activity(Cc2), valid[1]],
+        [valid[0], Measurement::Activity(Cc2)],
+        [opposite[0], Measurement::Activity(Cc2)],
+        [Measurement::Activity(Cc1), opposite[1]],
+        [Measurement::Activity(Cc1), Measurement::Activity(Cc2)],
         [
             valid[0],
             Measurement::Vbus {
@@ -60,6 +65,43 @@ fn wrong_pin_ambiguous_or_unreliable_scans_break_qualification() {
             assert_eq!(sink.observe(t, pair, Detected), None);
         }
         assert_eq!(sink.observe(221, valid, Detected), Some(Cc1));
+    }
+}
+
+#[test]
+fn periodic_signaling_preserves_only_an_existing_candidate_until_quiet_rp() {
+    for (pin, valid) in [(Cc1, scan(A3, BelowDefault)), (Cc2, scan(BelowDefault, A3))] {
+        let mut sink = SinkAttach::default();
+        let mut busy = valid;
+        busy[usize::from(pin == Cc2)] = Measurement::Activity(pin);
+        for t in 0..=111 {
+            // First quiet Rp at 1 ms; Source_Capabilities every 100 ms.
+            let pair = if t % 100 == 11 || t == 0 { busy } else { valid };
+            assert_eq!(sink.observe(t, pair, Detected), None);
+        }
+        assert_eq!(sink.observe(112, valid, Detected), Some(pin));
+    }
+}
+
+#[test]
+fn activity_and_open_share_one_deadline_from_the_last_quiet_rp() {
+    let valid = scan(A3, BelowDefault);
+    let busy = [Measurement::Activity(Cc1), valid[1]];
+    let open = scan(BelowDefault, BelowDefault);
+    // Last quiet Rp at 109 ms: a return at 124 ms must start over.
+    for (resume, mixed, attach) in [(123, true, 123), (124, true, 234), (240, false, 350)] {
+        let mut sink = SinkAttach::default();
+        for t in 0..110 {
+            assert_eq!(sink.observe(t, valid, Detected), None);
+        }
+        for t in 110..resume {
+            let pair = if mixed && t % 2 == 0 { open } else { busy };
+            assert_eq!(sink.observe(t, pair, Detected), None);
+        }
+        for t in resume..attach {
+            assert_eq!(sink.observe(t, valid, Detected), None);
+        }
+        assert_eq!(sink.observe(attach, valid, Detected), Some(Cc1));
     }
 }
 
