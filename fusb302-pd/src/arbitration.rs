@@ -31,10 +31,16 @@ impl Access {
     }
 
     pub(crate) fn allowed_with_vbus(self, status: Status, present: bool) -> bool {
+        present && self.line_ready(status)
+    }
+
+    /// Check only the bus and CC sample, not VBUS. A session with an independent
+    /// supply monitor must qualify power separately before submitting a packet.
+    #[must_use]
+    pub fn line_ready(self, status: Status) -> bool {
         let empty = status1::RX_EMPTY | status1::TX_EMPTY;
         let blocked = status1::RX_FULL | status1::TX_FULL | status1::OCP | status1::OVRTEMP;
         if status.status1 & (empty | blocked) != empty
-            || !present
             || status.status0 & (status0::ACTIVITY | status0::ALERT) != 0
         {
             return false;

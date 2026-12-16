@@ -100,13 +100,73 @@ pub struct Report<'a> {
     pub rx_pending: bool,
 }
 
-struct Pending {
+/// Confirmation evidence for one submitted packet. For sessions that own
+/// their own IRQ loop; never share a controller with an active `Transport`.
+pub struct Pending {
     sop: Sop,
     header: u16,
     submitted_ms: u64,
     good_crc_ms: Option<u64>,
     sent: bool,
+    retry_failed: bool,
     collision: bool,
+}
+
+impl Pending {
+    /// Start the observation window after the FIFO write completes.
+    pub fn new(sop: Sop, header: u16, submitted_ms: u64) -> Self {
+        Self {
+            sop,
+            header,
+            submitted_ms,
+            good_crc_ms: None,
+            sent: false,
+            retry_failed: false,
+            collision: false,
+        }
+    }
+
+    pub fn reset_with_zero_id(&self) -> bool {
+        soft_reset(self.header) && self.header & ID == 0
+    }
+
+    /// Only feed CRC-checked frames. PD Table 6.2: a cable acknowledgement
+    /// comes from the opposite end (bit 8); never check power role on SOP.
+    #[must_use]
+    pub fn acknowledge(&mut self, sop: Sop, header: u16, now_ms: impl FnOnce() -> u64) -> bool {
+        const CABLE_PLUG: u16 = 1 << 8;
+        if self.retry_failed
+            || !is_good_crc(header)
+            || self.sop != sop
+            || (self.header ^ header) & ID != 0
+            || (sop != Sop::Partner && (self.header ^ header) & CABLE_PLUG == 0)
+        {
+            return false;
+        }
+        self.good_crc_ms.get_or_insert_with(now_ms);
+        true
+    }
+
+    /// Latch I_TXSENT. A simultaneous or later I_RETRYFAIL conflicts with
+    /// either positive indication and must halt the session.
+    #[must_use]
+    pub fn observe_irq(&mut self, flags: u8) -> bool {
+        self.sent |= flags & interrupta::I_TXSENT != 0;
+        self.retry_failed |= flags & interrupta::I_RETRYFAIL != 0;
+        !self.retry_failed || (!self.sent && self.good_crc_ms.is_none())
+    }
+
+    pub fn expired(&self, now: u64) -> bool {
+        now.saturating_sub(self.submitted_ms) >= CONFIRM_MS
+    }
+
+    /// After ruling out faults, retries, collisions and resets, return the
+    /// first matching GoodCRC time, not the later confirmation time.
+    pub fn confirmed_at(&self, now: u64, status: u8) -> Option<u64> {
+        let empty = status & (status1::TX_EMPTY | status1::TX_FULL) == status1::TX_EMPTY;
+        self.good_crc_ms
+            .filter(|_| !self.retry_failed && (self.sent || (self.expired(now) && empty)))
+    }
 }
 
 enum State {
@@ -281,16 +341,9 @@ impl<B: I2c> Transport<B> {
             // PD §§6.1.2–3, 9.1.2.2.1.6: ignore revision for GoodCRC. Identity
             // is per SOP* and MessageID, not a global success interrupt.
             let tx = pending.as_mut().ok_or(Error::UnexpectedAck)?;
-            // Cable answers must originate at a plug (PD Table 6.2).
-            // SOP power role, by contrast, must not be verified.
-            const CABLE_PLUG: u16 = 1 << 8;
-            if tx.sop != ack.sop()
-                || (tx.header ^ ack.header()) & ID != 0
-                || (tx.sop != Sop::Partner && ack.header() & CABLE_PLUG == 0)
-            {
+            if !tx.acknowledge(ack.sop(), ack.header(), || now) {
                 return Err(Error::UnexpectedAck);
             }
-            tx.good_crc_ms.get_or_insert(now);
             received = None;
         }
         let tx = if let Some(mut tx) = pending {
@@ -298,12 +351,11 @@ impl<B: I2c> Transport<B> {
             if tx.collision && tx.good_crc_ms.is_some() {
                 return Err(Error::Collision);
             }
-            tx.sent |= irq.a & interrupta::I_TXSENT != 0;
-            let expired = now.saturating_sub(tx.submitted_ms) >= CONFIRM_MS;
+            if !tx.observe_irq(irq.a) {
+                return Err(Error::UnexpectedTx);
+            }
+            let expired = tx.expired(now);
             if irq.a & interrupta::I_RETRYFAIL != 0 {
-                if tx.sent || tx.good_crc_ms.is_some() {
-                    return Err(Error::UnexpectedTx);
-                }
                 Tx::NotAcknowledged
             } else if tx.collision && received.as_ref().is_some_and(|f| f.sop() == Sop::Partner) {
                 // PD §7.3, Table 7.3: deliver SOP, discard the pending TX.
@@ -321,9 +373,8 @@ impl<B: I2c> Transport<B> {
                 return Err(Error::Collision);
             } else if reset {
                 Tx::Interrupted
-            } else if let Some(at_ms) = tx.good_crc_ms
+            } else if let Some(at_ms) = tx.confirmed_at(now, status.status1)
                 && !self.reset_pending
-                && (tx.sent || (expired && status.status1 & status1::TX_EMPTY != 0))
             {
                 Tx::Acknowledged { at_ms }
             } else if expired {
@@ -456,14 +507,7 @@ impl<B: GatedBus> Transport<B> {
             self.state = State::Ready;
             return Ok(Start::Deferred);
         }
-        self.state = State::Waiting(Pending {
-            sop,
-            header,
-            submitted_ms: now_ms(),
-            good_crc_ms: None,
-            sent: false,
-            collision: false,
-        });
+        self.state = State::Waiting(Pending::new(sop, header, now_ms()));
         Ok(Start::Submitted)
     }
 }
