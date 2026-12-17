@@ -7,4 +7,4 @@ crc = "3.4.0"
 embedded-hal-async = "1.0.0"
 fusb302-driver = { path = "fusb302-driver", version = "0.1.0" }
 thiserror = "2.0.21"
-usbpd-traits = { git = "https://github.com/kralonur/usbpd", rev = "3cc44517fde9d567712335ea1db45d7ab182f48a" }
+usbpd-traits = { git = "https://github.com/kralonur/usbpd", rev = "599547121e8ca0eee1ba776de86ede92dcee4a4f" }

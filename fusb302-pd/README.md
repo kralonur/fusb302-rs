@@ -116,7 +116,7 @@ select orientation, flush a live FIFO or make an active port passive.
 
 ## Using the sink with usbpd
 
-`transport::Sink` implements [the pinned fork's Driver](https://github.com/kralonur/usbpd/blob/3cc44517fde9d567712335ea1db45d7ab182f48a/usbpd-traits/src/lib.rs).
+`transport::Sink` implements [the pinned fork's Driver](https://github.com/kralonur/usbpd/blob/599547121e8ca0eee1ba776de86ede92dcee4a4f/usbpd-traits/src/lib.rs).
 Use the **same Git source and revision** for your protocol stack. Configure
 the attached sink as above, with SOP only. The adapter handles hardware
 retries, matching GoodCRC timing and up to two messages arriving during TX.
