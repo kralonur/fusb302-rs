@@ -9,6 +9,22 @@ use usbpd_traits::{CableStatus, Driver, DriverRxError, VDM_RESPONSE_MS};
 #[path = "cable/queries.rs"]
 mod queries;
 
+#[test]
+fn inspection_never_powers_the_measured_pin_or_restores_vconn() {
+    use fusb302_driver::cc::Cc;
+    use fusb302_pd::cable::inspection_baseline;
+
+    // DS Table 18: MEAS on the active pin, VCONN on the other; restore both Rd.
+    for (active, allowed, restore) in [(Cc::Cc1, 0x24, 0x07), (Cc::Cc2, 0x18, 0x0b)] {
+        for route in 0..=u8::MAX {
+            assert_eq!(
+                inspection_baseline(active, route),
+                (route == allowed).then_some(restore)
+            );
+        }
+    }
+}
+
 struct Host {
     start: Option<CableStart>,
     ms: u64,

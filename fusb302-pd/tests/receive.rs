@@ -91,6 +91,21 @@ fn consecutive_packets_use_their_own_token_and_exact_tail() {
 }
 
 #[test]
+fn standard_only_capture_never_consumes_the_extended_header() {
+    // PD Table 6.2: Extended bit set. Reading even two more bytes would
+    // overrun this capture and consume data outside the authorized prefix.
+    let mut device = Fusb302::new(Bus(&[(0x43, &[0xe0, 0x81, 0x90])]), Address::B11);
+    assert!(matches!(
+        ready(fusb302_pd::read_standard_nonempty(
+            &mut device,
+            &mut [0; MAX_FRAME_BYTES]
+        )),
+        Err(ReadError::Frame(FrameError::UnsupportedExtended))
+    ));
+    assert!(device.into_inner().0.is_empty());
+}
+
+#[test]
 fn unsupported_length_stops_at_extended_header_and_corruption_never_yields_a_frame() {
     // PD Table 6.3: extended packets cannot be sized by ordinary NDO alone.
     let bus = Bus(&[

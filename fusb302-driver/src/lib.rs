@@ -93,7 +93,12 @@ pub enum Sop {
 impl Sop {
     /// Only bits 7:5 are defined. Reject reserved codes (DS Table 42).
     pub const fn from_token(token: u8) -> Option<Self> {
-        match token >> 5 {
+        Self::from_code(token >> 5)
+    }
+
+    /// Decode a right-aligned three-bit SOP* address (DS Table 42).
+    pub const fn from_code(code: u8) -> Option<Self> {
+        match code {
             0b111 => Some(Self::Partner),
             0b110 => Some(Self::Cable),
             0b101 => Some(Self::CableDoublePrime),

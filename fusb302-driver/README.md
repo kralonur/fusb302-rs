@@ -30,7 +30,7 @@ protocol features or results of tests on silicon.
 | 0B–0D | Power presets or individual blocks, local resets, OCP trip | 27–29 |
 | 10 | `set_control4` (audio toggle exit) | 16, 32 |
 | 3C–3D | `read_register` with `register::status0a` / `status1a` masks, `toggle_status` | 33–34 |
-| 3E–3F, 42 | `take_interrupts` (read-clear) | 35–36, 39 |
+| 3E–3F, 42 | `take_interrupt` or `take_interrupts` (read-clear) | 35–36, 39 |
 | 40–41 | `status` | 37–38 |
 | 43 | `read_fifo`, `load_tx`, `submit_tx`, `submit_if` | 40–42 |
 
@@ -42,6 +42,8 @@ protocol features or results of tests on silicon.
   byte at a time in `SNAPSHOT_REGISTERS` order instead of four bursts.
   Neither form is atomic (DS Figure 15 and Table 16).
 - `take_interrupts()` clears events as it reads them (DS Tables 35, 36, 39).
+  Use `take_interrupt(Interrupt::…)` for one latch at a time when the owner
+  must record each cleared byte before attempting the next read.
 - `read_fifo()` consumes bytes (DS Table 40). Use the leading token to
   identify each packet, not the last-packet flags in STATUS1 (DS Tables 38, 42).
 

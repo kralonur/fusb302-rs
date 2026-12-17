@@ -24,6 +24,11 @@ impl Cc {
     pub const fn measurement_bit(self) -> u8 {
         (self as u8) << 2
     }
+
+    /// SWITCHES0 VCONN_CC1/2 selection (DS Table 18), not authorization.
+    pub const fn vconn_bit(self) -> u8 {
+        (self as u8) << 4
+    }
 }
 
 // DS Table 18: each pair of SWITCHES0 bits addresses CC1 then CC2.
@@ -239,7 +244,7 @@ impl<B: I2c> Fusb302<B> {
     pub(crate) async fn check_tx_pin(&mut self, pin: Cc) -> Result<(), RouteError<B::Error>> {
         let [switches, _, measure] = self.manual_route().await?;
         if switches & MEASURE_CC != pin.measurement_bit()
-            || switches & ((pin as u8) << 4) != 0
+            || switches & pin.vconn_bit() != 0
             || measure & MEAS_VBUS != 0
         {
             return Err(RouteError::WrongPin);
@@ -416,8 +421,9 @@ impl<B: I2c> Fusb302<B> {
         let other = match active {
             Cc::Cc1 => Cc::Cc2,
             Cc::Cc2 => Cc::Cc1,
-        } as u8;
-        let routed = (switches & !(other | (other << 6))) | (other << 4);
+        };
+        let pulls = Termination::Rd.bits(other) | Termination::Rp.bits(other);
+        let routed = (switches & !pulls) | other.vconn_bit();
         self.write_checked(register::SWITCHES0, routed, u8::MAX)
             .await
     }

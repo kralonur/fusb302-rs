@@ -60,6 +60,17 @@ pub struct Control1 {
 }
 
 impl Control1 {
+    /// Decode only persistent fields, never replaying RX_FLUSH (DS Table 23).
+    pub const fn from_bits(bits: u8) -> Self {
+        Self {
+            sop_prime: bits & 1 != 0,
+            sop_double_prime: bits & (1 << 1) != 0,
+            bist_mode2: bits & (1 << 4) != 0,
+            sop_prime_debug: bits & (1 << 5) != 0,
+            sop_double_prime_debug: bits & (1 << 6) != 0,
+        }
+    }
+
     pub const fn bits(self) -> u8 {
         ((self.sop_double_prime_debug as u8) << 6)
             | ((self.sop_prime_debug as u8) << 5)
@@ -139,6 +150,22 @@ pub struct Control3 {
 }
 
 impl Control3 {
+    /// Decode only persistent fields, never replaying SEND_HARD_RESET (DS Table 25).
+    pub const fn from_bits(bits: u8) -> Self {
+        Self {
+            auto_retry: bits & 1 != 0,
+            retries: match (bits >> 1) & 0b11 {
+                0 => Retries::Zero,
+                1 => Retries::One,
+                2 => Retries::Two,
+                _ => Retries::Three,
+            },
+            auto_soft_reset: bits & (1 << 3) != 0,
+            auto_hard_reset: bits & (1 << 4) != 0,
+            bist_tmode: bits & (1 << 5) != 0,
+        }
+    }
+
     pub const fn bits(self) -> u8 {
         ((self.bist_tmode as u8) << 5)
             | ((self.auto_hard_reset as u8) << 4)
@@ -161,11 +188,15 @@ const CONTROL0_SETTINGS: u8 = 0b0010_1110;
 // DS Table 22: self-clearing command, not a persistent setting.
 const TX_START: u8 = 1;
 
-// DS Table 23: SOP filters and BIST_MODE2 are persistent.
-const CONTROL1_SETTINGS: u8 = 0b0111_0011;
+// DS Table 23: self-clearing RX FIFO flush command.
+const RX_FLUSH: u8 = 1 << 2;
 
-// DS Table 25: BIST, automatic resets and retries are persistent.
-const CONTROL3_SETTINGS: u8 = 0b0011_1111;
+// DS Table 25: self-clearing on-wire reset command.
+const SEND_HARD_RESET: u8 = 1 << 6;
+
+// Persistent fields only, excluding commands and reserved bits.
+const CONTROL1_SETTINGS: u8 = Control1::from_bits(u8::MAX).bits();
+const CONTROL3_SETTINGS: u8 = Control3::from_bits(u8::MAX).bits();
 
 impl<B: I2c> Fusb302<B> {
     /// Replace CONTROL0 without starting transmission or flushing TX.
@@ -243,7 +274,6 @@ impl<B: I2c> Fusb302<B> {
     pub async fn set_bist_test_data(&mut self, enabled: bool) -> Result<bool, B::Error> {
         const RETRY: u8 = 0x07;
         const BIST_TMODE: u8 = 1 << 5;
-        const SEND_HARD_RESET: u8 = 1 << 6;
         let [current] = self.read(register::CONTROL3).await?;
         let defined = CONTROL3_SETTINGS | SEND_HARD_RESET;
         if enabled && current & defined & !RETRY != 0 {
@@ -256,21 +286,17 @@ impl<B: I2c> Fusb302<B> {
     }
 
     // Keep only R/W fields. Never echo reserved or self-clearing bits.
-    async fn control_command(
-        &mut self,
-        reg: u8,
-        settings: u8,
-        command: u8,
-    ) -> Result<(), B::Error> {
-        let [current] = self.read::<1>(reg).await?;
-        self.write(reg, (current & settings) | command).await
+    async fn control0_command(&mut self, command: u8) -> Result<(), B::Error> {
+        let [current] = self.read(register::CONTROL0).await?;
+        self.write(register::CONTROL0, (current & CONTROL0_SETTINGS) | command)
+            .await
     }
 
-    /// Pulse TX_START for a previously loaded FIFO (DS Table 22).
-    /// The caller owns arbitration and must keep BIST_MODE2 off for packets.
+    /// Pulse TX_START (DS Table 22). The caller owns arbitration and must
+    /// keep BIST_MODE2 off for packets. For a supervised carrier the caller
+    /// must already have verified BIST_MODE2 and excluded pending packets.
     pub async fn start_tx(&mut self) -> Result<(), B::Error> {
-        self.control_command(register::CONTROL0, CONTROL0_SETTINGS, TX_START)
-            .await
+        self.control0_command(TX_START).await
     }
 
     /// Pulse TX_START only with BIST_MODE2 set and the TX FIFO empty
@@ -299,21 +325,38 @@ impl<B: I2c> Fusb302<B> {
     /// Request TX FIFO flush without asserting TX_START (DS Table 22).
     pub async fn flush_tx(&mut self) -> Result<(), B::Error> {
         const TX_FLUSH: u8 = 1 << 6;
-        self.control_command(register::CONTROL0, CONTROL0_SETTINGS, TX_FLUSH)
-            .await
+        self.control0_command(TX_FLUSH).await
     }
 
     /// Request RX FIFO flush (DS Table 23). Quiesce reception first to avoid discarding live traffic.
     pub async fn flush_rx(&mut self) -> Result<(), B::Error> {
-        const RX_FLUSH: u8 = 1 << 2;
-        self.control_command(register::CONTROL1, CONTROL1_SETTINGS, RX_FLUSH)
+        let [current] = self.read(register::CONTROL1).await?;
+        self.flush_rx_with_control1(Control1::from_bits(current))
+            .await
+    }
+
+    /// Replace CONTROL1 and flush RX in a single write (DS Table 23).
+    /// Quiesce reception first to avoid discarding live traffic.
+    pub async fn flush_rx_with_control1(&mut self, settings: Control1) -> Result<(), B::Error> {
+        self.write(register::CONTROL1, settings.bits() | RX_FLUSH)
             .await
     }
 
     /// Request a Hard Reset on the wire; does not wait for I_HARDSENT (DS Tables 25, 35).
     pub async fn send_hard_reset(&mut self) -> Result<(), B::Error> {
-        const SEND_HARD_RESET: u8 = 1 << 6;
-        self.control_command(register::CONTROL3, CONTROL3_SETTINGS, SEND_HARD_RESET)
+        let [current] = self.read(register::CONTROL3).await?;
+        self.send_hard_reset_with_control3(Control3::from_bits(current))
+            .await
+    }
+
+    /// Replace CONTROL3 and request a Hard Reset in a single write (DS Table 25).
+    /// Use after a separate read when the caller must track a possible send
+    /// even if the command write fails or is cancelled.
+    pub async fn send_hard_reset_with_control3(
+        &mut self,
+        settings: Control3,
+    ) -> Result<(), B::Error> {
+        self.write(register::CONTROL3, settings.bits() | SEND_HARD_RESET)
             .await
     }
 }

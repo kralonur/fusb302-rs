@@ -183,6 +183,21 @@ pub trait GatedBus: I2c {
     ) -> impl Future<Output = Result<bool, Self::Error>>;
 }
 
+// Borrowing a gated bus must delegate to the same exclusive operation.
+impl<B: GatedBus + ?Sized> GatedBus for &mut B {
+    async fn gated_write(
+        &mut self,
+        address: u8,
+        status_register: u8,
+        allow: impl FnOnce(Status) -> bool,
+        bytes: &[u8],
+    ) -> Result<bool, Self::Error> {
+        (**self)
+            .gated_write(address, status_register, allow, bytes)
+            .await
+    }
+}
+
 impl<B: GatedBus> Fusb302<B> {
     /// Like [`Self::submit_tx`], but never enqueue a packet if the live
     /// status check refuses. An I²C error does not establish whether TX began.

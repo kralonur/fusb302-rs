@@ -7,6 +7,11 @@ USB Power Delivery R2.0 V1.3 and **TC** to
 [USB Type-C Release 2.5](https://www.usb.org/document-library/usb-type-cr-cable-and-connector-specification-release-25)
 (March 2026).
 
+A session that already owns the FIFO and read-clear interrupts can use
+`arbitration::Access::line_ready`, `transport::Pending` and `cable` settings
+without running another transport. The owner must supervise VBUS separately,
+authorize the physical route and retain exclusive access through TX submission.
+
 ## Fixed sink attachment
 
 `attach::SinkAttach` tracks a non-accessory receptacle sink. It does not
@@ -29,7 +34,11 @@ load or establishes vSafe5V (DS Tables 10, 37).
 ## Framing
 
 Use `decode` for captures or `read_frame` at a known, completed RX boundary.
-Both check the SOP* token, header, length and software CRC. `Frame::data()`
+After independently establishing a completed, nonempty FIFO, `read_nonempty`
+skips the status read. For standard-only captures, `read_standard_nonempty`
+stops at the first extended header indication; discard the rest before reuse.
+All readers check the SOP* token, header, length and software CRC before
+returning a frame. `Frame::data()`
 retains the wire bytes between the message header and CRC. For extended
 packets, `Frame::extended()` separates the payload from the extended header
 and padding (PD Tables 6.3, 6.48).

@@ -4,6 +4,7 @@ use super::{
     Access, CableQuery, CableReply, Error, GatedBus, MAX_FRAME_BYTES, Platform, Sink, Sop, Start,
     Tx, fault, identity, tx,
 };
+use crate::cable::{FIRST_PLUG, PARTNER, SECOND_PLUG};
 use crate::transport::{ID, State};
 use fusb302_driver::{
     Power, Snapshot,
@@ -396,17 +397,17 @@ impl<B: GatedBus, P: Platform> Sink<B, P> {
         if !Access::StartPd3Contract.allowed(snapshot.status) {
             return Ok(false);
         }
-        self.filter(Control1 {
-            sop_prime: !handoff.second(),
-            sop_double_prime: handoff.second(),
-            ..Control1::default()
+        self.filter(if handoff.second() {
+            SECOND_PLUG
+        } else {
+            FIRST_PLUG
         })
         .await?;
         Ok(true)
     }
 
     async fn restore(&mut self, handoff: Handoff, revision: u8) -> Result<(), DriverRxError> {
-        self.filter(Control1::default()).await?;
+        self.filter(PARTNER).await?;
         if revision == 1 {
             self.transport
                 .device

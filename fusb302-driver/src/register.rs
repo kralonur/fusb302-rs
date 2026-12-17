@@ -12,7 +12,8 @@ pub(crate) const CONTROL2: u8 = 0x08;
 pub(crate) const CONTROL3: u8 = 0x09;
 pub(crate) const MASK: u8 = 0x0a;
 pub(crate) const POWER: u8 = 0x0b;
-pub(crate) const RESET: u8 = 0x0c;
+/// Write-only reset command address for fault reporting (DS Table 28).
+pub const RESET: u8 = 0x0c;
 pub(crate) const OCPREG: u8 = 0x0d;
 pub(crate) const MASKA: u8 = 0x0e;
 pub(crate) const MASKB: u8 = 0x0f;
@@ -24,7 +25,7 @@ pub(crate) const INTERRUPTA: u8 = 0x3e;
 pub(crate) const STATUS0: u8 = 0x40;
 pub(crate) const STATUS1: u8 = 0x41;
 /// DS Table 40: reads advance the FIFO, not the register address.
-pub(crate) const FIFOS: u8 = 0x43;
+pub const FIFOS: u8 = 0x43;
 
 // DS Table 19: SWITCHES1 automatic GoodCRC response enable.
 pub(crate) const AUTO_CRC: u8 = 1 << 2;

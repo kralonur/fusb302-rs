@@ -10,6 +10,7 @@ use thiserror::Error;
 
 pub mod arbitration;
 pub mod attach;
+pub mod cable;
 mod extended;
 pub mod sniffer;
 pub mod transport;
@@ -253,6 +254,24 @@ pub async fn read_nonempty<'a, B: I2c>(
     device: &mut Fusb302<B>,
     buffer: &'a mut [u8; MAX_FRAME_BYTES],
 ) -> Result<Frame<'a>, ReadError<B::Error>> {
+    read_packet(device, buffer, true).await
+}
+
+/// Like [`read_nonempty`], but reject extended messages after the token and
+/// PD header, without reading their extended header or body. The caller must
+/// discard the remaining FIFO contents before attempting another packet.
+pub async fn read_standard_nonempty<'a, B: I2c>(
+    device: &mut Fusb302<B>,
+    buffer: &'a mut [u8; MAX_FRAME_BYTES],
+) -> Result<Frame<'a>, ReadError<B::Error>> {
+    read_packet(device, buffer, false).await
+}
+
+async fn read_packet<'a, B: I2c>(
+    device: &mut Fusb302<B>,
+    buffer: &'a mut [u8; MAX_FRAME_BYTES],
+    extended: bool,
+) -> Result<Frame<'a>, ReadError<B::Error>> {
     // DS Tables 40, 42: read the token and header first, then consume
     // exactly the declared data and CRC, leaving any next token in place.
     let (head, tail) = buffer.split_at_mut(PREFIX_BYTES);
@@ -262,6 +281,9 @@ pub async fn read_nonempty<'a, B: I2c>(
     // its second header unless we have a supported, bounded wire length.
     let mut read = 0;
     if prefix.header & EXTENDED != 0 {
+        if !extended {
+            return Err(FrameError::UnsupportedExtended.into());
+        }
         read = extended::HEADER_BYTES;
         device
             .read_fifo(&mut tail[..read])
