@@ -21,7 +21,7 @@ role authorization belong to the application or its PD stack.
 
 For a passive tap use `sniffer::Sniffer`, not a sink with software TX disabled:
 an active controller may acknowledge packets autonomously. The sink adapter
-targets the [maintained trait fork](https://github.com/kralonur/usbpd/tree/7691208b68055c378230a7a231131a1709a0e2f8/usbpd-traits),
+targets the [maintained trait fork](https://github.com/kralonur/usbpd/tree/714d82a71269d744ab0dba531b58970cb118a7fb/usbpd-traits),
 not the registry crate of the same version. Cable queries and BIST require
 explicit platform authorization. Discovery uses SOP′ only; SOP″ is for a
 second active controller's Status, not another discovery pass (PD Table 7.5,
