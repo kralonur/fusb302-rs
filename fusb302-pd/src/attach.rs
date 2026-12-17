@@ -54,7 +54,7 @@ impl SinkAttach {
             return self.observe_vbus(vbus);
         }
 
-        // PD 3.2 v1.2 §7.31.3.1, Table 7.9: Source_Capabilities may recur
+        // PD R3.3 V1.0 §7.31.3.1, Table 7.10: Source_Capabilities may recur
         // every 100 ms, sooner than our tCCDebounce. TC §4.5.2.2.4.2:
         // signaling can look open. Bound both by the same tPDDebounce
         // window from the last quiet Rp, never from the last busy scan.

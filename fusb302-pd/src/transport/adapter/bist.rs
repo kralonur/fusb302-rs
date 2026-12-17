@@ -1,4 +1,4 @@
-//! One-shot SOP BIST Carrier and Test Data modes (PD §§9.2.26.4.1–2).
+//! One-shot SOP BIST Carrier and Test Data modes (PD §§9.2.28.1–2).
 
 use super::{
     BistRequest, DriverTxError, Error, GatedBus, Platform, Sink, State, fault, interrupta, pending,
@@ -10,7 +10,7 @@ use fusb302_driver::{
     register::{interrupt, status1},
 };
 
-// PD §§7.31.6.1–2, Table 7.9: start within 300 ms of GoodCRC (the
+// PD §§7.31.6.1–2, Table 7.10: start within 300 ms of GoodCRC (the
 // platform must authorize a fresh request); tBISTContMode = 30/45/60 ms.
 const ENTRY_MS: u64 = 300;
 const NOMINAL_MS: u64 = 45;
@@ -119,7 +119,7 @@ impl<B: GatedBus, P: Platform> Sink<B, P> {
     /// Opt in immediately after `Driver::receive` delivers a policy-approved
     /// Test Data BDO. Not invoked by the trait. Returns `Ok` only after tester
     /// Hard Reset and verified shutdown; transition the sink to default then.
-    /// No carrier timer applies (PD §§6.4.3.1, 7.31.6, 9.2.26.4.2.1).
+    /// No carrier timer applies (PD §§6.4.3.1, 7.31.6, 9.2.28.2.1).
     ///
     /// A refusal before arming performs no I/O. Once armed, *every* exit
     /// ends this session. On error or cancellation the independent supervisor

@@ -1,8 +1,8 @@
 use crate::{FrameError, OBJECT_BYTES};
 
-// PD R3.2 V1.2 Table 6.48: 16-bit Extended Message Header.
+// PD R3.3 V1.0 Table 6.57: 16-bit Extended Message Header.
 pub(super) const HEADER_BYTES: usize = 2;
-// PD Table 6.65: MaxExtendedMsgChunkLen and MaxExtendedMsgLen.
+// PD Table 6.74: MaxExtendedMsgChunkLen and MaxExtendedMsgLen.
 const CHUNK_BYTES: usize = 26;
 const MAX_DATA_SIZE: usize = 260;
 
@@ -35,7 +35,7 @@ pub(super) struct Layout {
 
 impl Layout {
     pub(super) fn parse(data: &[u8], object_bytes: usize) -> Result<Self, FrameError> {
-        // PD Table 6.48: bit 9 is reserved and ignored by receivers.
+        // PD Table 6.57: bit 9 is reserved and ignored by receivers.
         let bits = u16::from_le_bytes(*data.first_chunk().ok_or(FrameError::Truncated)?);
         let chunked = bits & 0x8000 != 0;
         let number = ((bits >> 11) & 0xf) as u8;
@@ -43,12 +43,12 @@ impl Layout {
         let size = bits & 0x01ff;
         let total = usize::from(size);
         let offset = usize::from(number) * CHUNK_BYTES;
-        // PD §6.1.1 and Table 6.48: only requests have no data block.
+        // PD §6.1.1 and Table 6.57: only requests have no data block.
         if total > MAX_DATA_SIZE || request != (total == 0) {
             return Err(FrameError::InvalidExtended);
         }
         if chunked && offset >= MAX_DATA_SIZE {
-            // Table 6.48: ignore numbers 10..15, not other framing errors.
+            // Table 6.57: ignore numbers 10..15, not other framing errors.
             // Without a usable index, §6.5.1.1 still requires one padded
             // request, a full chunk or the padded final remainder.
             let remainder = total % CHUNK_BYTES;

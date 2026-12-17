@@ -21,16 +21,16 @@ role authorization belong to the application or its PD stack.
 
 For a passive tap use `sniffer::Sniffer`, not a sink with software TX disabled:
 an active controller may acknowledge packets autonomously. The sink adapter
-targets the [maintained trait fork](https://github.com/kralonur/usbpd/tree/714d82a71269d744ab0dba531b58970cb118a7fb/usbpd-traits),
+targets the [maintained trait fork](https://github.com/kralonur/usbpd/tree/a2e7c0725b692b2e854937443329f67a64c1075c/usbpd-traits),
 not the registry crate of the same version. Cable queries and BIST require
 explicit platform authorization. Discovery uses SOP′ only; SOP″ is for a
 second active controller's Status, not another discovery pass (PD Table 7.5,
 §8.7.1.2). The adapter supports Carrier Mode and Test Data, not shared
-capacity policy (PD §§6.4.3, 9.2.26.4).
+capacity policy (PD §§6.4.3, 9.2.28).
 
 Source comments cite **DS** for [onsemi FUSB302B/D, Rev. 5 (August 2021)](https://www.onsemi.com/download/data-sheet/pdf/fusb302b-d.pdf)
-and **PD** for USB Power Delivery R3.2 V1.2 (August 2026). **PD2** refers
-to USB Power Delivery R2.0 V1.3. **TC** refers to
+and **PD** for [USB Power Delivery R3.3 V1.0](https://www.usb.org/document-library/usb-power-delivery)
+(October 2026). **TC** refers to
 [USB Type-C Release 2.5](https://www.usb.org/document-library/usb-type-cr-cable-and-connector-specification-release-25)
 (March 2026). Use these editions for section and table numbers. DS Tables 7–8
 specify 4–21 V operation at the VBUS pin. The 28 V absolute maximum is

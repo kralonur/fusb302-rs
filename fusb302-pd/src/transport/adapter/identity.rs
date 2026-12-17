@@ -1,14 +1,14 @@
-//! SOP′ Discover Identity wire format. PD: USB PD R3.2 V1.2; PD2: R2.0 V1.3.
+//! SOP′ Discover Identity wire format. PD: USB PD R3.3 V1.0.
 
 use crate::{Frame, Sop};
 use usbpd_traits::{CableReport, CableStatus};
 
-// PD Tables 6.2, 6.5; PD2 Tables 6-1, 6-3. On SOP′ bit 8 identifies
+// PD Tables 6.2, 6.5. On SOP′ bit 8 identifies
 // the sender, not its power role. Bit 5 is reserved even for a DFP.
 const VENDOR_DEFINED: u16 = 0x0f;
 const CABLE_PLUG: u16 = 1 << 8;
 
-// PD Table 6.33, §6.4.12.2.1; PD2 Table 6-19. USB-IF SID, structured,
+// PD Table 6.33, §6.4.12.2.1. USB-IF SID, structured,
 // Discover Identity REQ. SVDM 1.0 has zero version bits; 2.1 sets both fields.
 const DISCOVER_IDENTITY: u32 = 0xff00_8001;
 const SVDM_2_1: u32 = (1 << 13) | (1 << 11);
@@ -62,7 +62,7 @@ fn classify(objects: &[u32], revision: u8) -> Option<CableStatus> {
     let vdm = *objects.first()?;
     // PD Table 6.33: compare SID, structured bit and command. Ignore object
     // position and bit 5. Major 10b/11b is received as 2.x. Only SVDM 2.x
-    // defines minor bits; PD2 Table 6-19 reserves them and requires 1.0.
+    // defines minor bits; for PD2 compatibility accept only SVDM 1.0.
     let svdm2 = (vdm >> 13) & 3 != 0;
     if vdm & 0xffff_801f != DISCOVER_IDENTITY || (svdm2 && (revision == 1 || (vdm >> 11) & 3 > 1)) {
         return None;
@@ -75,10 +75,10 @@ fn classify(objects: &[u32], revision: u8) -> Option<CableStatus> {
         1 if objects.len() >= 5 => {}
         _ => return None,
     }
-    // PD Tables 6.34, 6.36, 6.42–6.44; PD2 Tables 6-23, 6-28, 6-29.
+    // PD Tables 6.34, 6.36, 6.45–6.52.
     // Exclude VPD. Active v1.3 needs VDO2; don't apply modern version bits
-    // to legacy layouts. Preserve extra VDOs without interpreting them
-    // (§8.6.1.2.3). An identity is not authorization to draw cable current.
+    // to legacy layouts. Preserve extra VDOs without interpreting them.
+    // Identity does not authorize drawing cable current (§8.6.1.2.2).
     match (objects[1] >> 27) & 7 {
         3 => Some(CableStatus::Identity),
         4 if svdm2 && (objects[4] >> 21) & 7 == 3 && objects.len() < 6 => None,

@@ -2,10 +2,10 @@
 
 Allocation-free USB PD framing and asynchronous sink transport for the FUSB302B.
 **DS** refers to [onsemi FUSB302B/D, Rev. 5 (August 2021)](https://www.onsemi.com/download/data-sheet/pdf/fusb302b-d.pdf).
-**PD** refers to USB Power Delivery R3.2 V1.2 (August 2026), **PD2** to
-USB Power Delivery R2.0 V1.3 and **TC** to
+**PD** refers to [USB Power Delivery R3.3 V1.0](https://www.usb.org/document-library/usb-power-delivery)
+(October 2026) and **TC** to
 [USB Type-C Release 2.5](https://www.usb.org/document-library/usb-type-cr-cable-and-connector-specification-release-25)
-(March 2026).
+(March 2026). PD2 and PD3 denote wire revisions 2.0 and 3.x (PD Table 6.2).
 
 A session that already owns the FIFO and read-clear interrupts can use
 `arbitration::Access::line_ready`, `transport::Pending` and `cable` settings
@@ -22,7 +22,7 @@ VBUS at least every 3 ms. It requires one unambiguous Rp orientation for
 candidate pin is tolerated for less than 15 ms since the last quiet Rp,
 only with the other pin open. A missed scan restarts qualification. A
 fresh, quiet Rp is required to attach (TC §4.5.2.2.4.2, Table 4-34;
-PD §7.31.3.1, Table 7.9; DS Table 37).
+PD §7.31.3.1, Table 7.10; DS Table 37).
 
 After attachment keep Rd on the active pin. Call `observe_vbus` without
 rerouting CC. Use contract-appropriate disconnect thresholds and report
@@ -41,14 +41,14 @@ All readers check the SOP* token, header, length and software CRC before
 returning a frame. `Frame::data()`
 retains the wire bytes between the message header and CRC. For extended
 packets, `Frame::extended()` separates the payload from the extended header
-and padding (PD Tables 6.3, 6.48).
+and padding (PD Tables 6.3, 6.57).
 
 A packet fits in a 35-byte RX buffer, including the token and CRC. This
 supports individual chunks of a block up to 260 bytes, chunk requests,
 and unchunked payloads up to 26 bytes. Longer **unchunked** packets are
 unsupported: do not advertise unrestricted unchunked capability. The caller
 owns chunk ordering, requests and reassembly (PD §§6.1.4, 6.5.1.1, Tables
-6.48, 6.65; DS p. 11, Tables 40–42). For chunk numbers 10–15 the active
+6.57, 6.74; DS p. 11, Tables 40–42). For chunk numbers 10–15 the active
 transport ignores an otherwise valid packet only after consuming its bounded
 length and checking its CRC. Diagnostic readers report
 `FrameError::InvalidChunkNumber`. Bad CRC and uncertain alignment still
@@ -91,7 +91,7 @@ select orientation, flush a live FIFO or make an active port passive.
 2. For TX implement `fusb302_driver::tx::GatedBus`. Hold one bus lease from
    sampling STATUS0/1 through TXON. Bound that delay on the actual target;
    a shared async bus alone does not guarantee tSinkDelay (5 ms maximum,
-   PD §7.2 and Table 7.9).
+   PD §7.2 and Table 7.10).
 3. Call `start` with the SOP address, wire bytes (no CRC), access class and
    a monotonic millisecond clock. Use `Access::StartPd3Contract` for a new
    sink AMS under a PD3 explicit contract, **including cable traffic**.
@@ -116,7 +116,7 @@ select orientation, flush a live FIFO or make an active port passive.
 
 ## Using the sink with usbpd
 
-`transport::Sink` implements [the pinned fork's Driver](https://github.com/kralonur/usbpd/blob/714d82a71269d744ab0dba531b58970cb118a7fb/usbpd-traits/src/lib.rs).
+`transport::Sink` implements [the pinned fork's Driver](https://github.com/kralonur/usbpd/blob/a2e7c0725b692b2e854937443329f67a64c1075c/usbpd-traits/src/lib.rs).
 Use the **same Git source and revision** for your protocol stack. Configure
 the attached sink as above, with SOP only. The adapter handles hardware
 retries, matching GoodCRC timing and up to two messages arriving during TX.
@@ -163,7 +163,7 @@ next receive; the transmit reports `Discarded`, not proof it was unsent.
 
 Only opt in through `Platform::cable_ready` when Ready as sink/DFP and
 already the VCONN Source, with an explicit PD3 fixed 5 V contract and
-measured vSafe5V (4.75–5.5 V, PD Table 4.8). Allow 50 ms from the later
+measured vSafe5V (4.75–5.5 V, PD Table 4.9). Allow 50 ms from the later
 of VCONN and VBUS for the marker (TC Table 4-24). Keep monitoring both
 rails and the roles throughout. The adapter checks the active Rd, CC,
 TX and opposite VCONN routing, SOP-only filters and PD3 auto-retry
@@ -173,8 +173,8 @@ Use `CableStart::Fresh` only for known fresh SOP′ state. After a VCONN
 swap use `AfterVconnSwap`: the adapter first synchronizes with SOP′
 Soft_Reset and Accept (PD §§6.1.3.2, 7.1.1). Both starts use the PD3
 SinkTxOK gate, even if the cable answers at PD2. The VDM timer starts
-at the observed GoodCRC, not late TX confirmation: 50 ms for PD3 requests,
-30 ms for PD2 (PD §7.31.11.1, Table 7.9; PD2 Table 6-32).
+at the observed GoodCRC, not late TX confirmation. PD3 requests use 50 ms
+(PD §7.31.11.1, Table 7.10). For PD2 compatibility the adapter uses 30 ms.
 SOP traffic takes priority and is queued with its original IDs.
 
 Normal returns restore and verify CONTROL1 and CONTROL3. `Deferred` means
@@ -198,17 +198,17 @@ the application must have exclusive access to the concrete sink.
 
 | `CableQuery` | Eligibility and response | PD reference |
 | --- | --- | --- |
-| `Svids` | Modal cable, SOP′. Up to 12 SVIDs per page in wire order. | Table 6.46, §8.6.2 |
+| `Svids` | Modal cable, SOP′. Up to 12 SVIDs per page in wire order. | Table 6.55, §8.6.2 |
 | `Modes(svid)` | Nonzero SVID from the current page. Up to six opaque VDOs. | §§6.4.12.5, 8.6.3 |
-| `Status` | PD3 SOP′, active or optionally passive. Two-byte cable SDB, not partner status. | §6.3.18, Table 6.52 |
-| `SecondStatus` | PD3 SOP″ only for an active cable with a second controller. | Tables 6.43, 7.5 |
-| `Manufacturer` | PD3 SOP′. VID, PID and 0–21 bytes before the required NUL. | Tables 6.56–57 |
+| `Status` | PD3 SOP′, active or optionally passive. Two-byte cable SDB, not partner status. | §6.3.18, Table 6.61 |
+| `SecondStatus` | PD3 SOP″ only for an active cable with a second controller. | Tables 6.47, 7.5 |
+| `Manufacturer` | PD3 SOP′. VID, PID and 0–21 bytes before the required NUL. | Tables 6.65–66 |
 | `Revision` | PD3 active cable SOP′. Raw Revision Message Data Object. | Table 6.31, §7.25 |
 
 SOP′ discovery applies to both plugs; **never send discovery to SOP″**
 (§8.7.1.2). SOP′ and SOP″ maintain separate MessageIDs and duplicate
 history. After a VCONN swap the first SOP″ query also performs its own
-Soft_Reset/Accept (§§7.1.1, 7.32.1–3). Follow-ups retain the common
+Soft_Reset/Accept (§§7.1.1, 7.32.1). Follow-ups retain the common
 PD and structured VDM versions (§§6.1.3.2, 8.5.1).
 
 Request modes of interest before advancing the page. While `more` is true,
@@ -230,7 +230,7 @@ a cancelled future. Otherwise leave it disabled. The adapter targets 45 ms,
 clears and checks BIST_MODE2, resets local PD logic and ends the session
 without sending Hard Reset. The supervisor owns transition to default.
 Entry must be within 300 ms of request GoodCRC; the carrier must last
-30–60 ms (DS Tables 22–23, 25, 28; PD §§7.31.6, 9.2.26.4.1.1, Table 7.9).
+30–60 ms (DS Tables 22–23, 25, 28; PD §§7.31.6, 9.2.28.1.1, Table 7.10).
 
 ### BIST Test Data
 
@@ -244,10 +244,10 @@ Independently supervise detach, reset, cancellation and stalled I²C.
 
 The controller acknowledges then discards incoming traffic. There is **no
 carrier timer**. Only tester Hard Reset followed by verified BIST_TMODE
-clear returns success (DS p. 12, Table 25; PD §§6.4.3.1, 9.2.26.4.2.1).
+clear returns success (DS p. 12, Table 25; PD §§6.4.3.1, 9.2.28.2.1).
 Then transition to default. Every armed exit ends the session. On failure
 or cancellation keep supervision armed and verify shutdown before reuse.
-Shared Capacity BIST is not a mode of this fixed sink (§6.4.3.2).
+Shared Capacity BIST is deprecated (§6.4.3.2).
 
 ## Recovery
 
@@ -277,6 +277,6 @@ Before deployment, use independent measurements and a PD analyzer to verify:
   to SOP-only reception (TC Table 4-24; PD §7.1.1).
 - Actual carrier entry, duration and independent cutoff; Test Data GoodCRC
   under sustained traffic and verified exit on tester Hard Reset. Verify
-  recovery after cancellation and bus loss (PD §§7.31.6, 9.2.26.4).
+  recovery after cancellation and bus loss (PD §§7.31.6, 9.2.28).
 
 These are physical acceptance checks, not claims of USB-IF compliance.

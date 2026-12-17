@@ -492,7 +492,7 @@ fn recovery_refuses_live_rx_and_flushes_both_fifos_after_disconnect() {
 #[test]
 fn invalid_chunk_numbers_do_not_hide_a_coalesced_ack() {
     run(async {
-        // PD Table 6.48: request 10 and full data chunk 15. CRCs from zlib.
+        // PD Table 6.57: request 10 and full data chunk 15. CRCs from zlib.
         const FULL: [u8; 30] = {
             let mut bytes = [0; 30];
             bytes[26] = 0x26;

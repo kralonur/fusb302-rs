@@ -129,7 +129,7 @@ fn unsupported_length_stops_at_extended_header_and_corruption_never_yields_a_fra
 #[test]
 fn extended_reads_stop_at_each_crc() {
     // PD Figure 6.1: final chunk of 29 bytes, request for chunk 1.
-    // Then unchunked with reserved NDO and bit 9 set (Tables 6.3, 6.48).
+    // Then unchunked with reserved NDO and bit 9 set (Tables 6.3, 6.57).
     // CRCs computed independently using Python zlib.crc32.
     let bus = Bus(&[
         (0x40, &[0, 0]),
@@ -218,7 +218,7 @@ fn full_packets_preserve_boundaries_and_check_every_byte() {
 
 #[test]
 fn out_of_range_chunks_are_diagnosed_only_after_the_crc() {
-    // Table 6.48: request 10. CRC independently computed with zlib.crc32.
+    // Table 6.57: request 10. CRC independently computed with zlib.crc32.
     let mut bytes = [0xe0, 0x81, 0x90, 0, 0xd4, 0, 0, 0x22, 0xdc, 0xa8, 0x3f];
     for len in 5..bytes.len() {
         assert_eq!(decode(&bytes[..len]), Err(FrameError::Truncated));
