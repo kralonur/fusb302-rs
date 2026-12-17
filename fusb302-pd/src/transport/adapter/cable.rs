@@ -26,7 +26,7 @@ pub enum CableStart {
     AfterVconnSwap,
 }
 
-// DS Table 25, PD Table 7.11: require the normal PD3 SOP retry setting
+// DS Table 25, PD Table 7.12: require the normal PD3 SOP retry setting
 // before handoff. A PD2 cable request temporarily selects three retries.
 const NORMAL: Control3 = Control3 {
     auto_retry: true,
@@ -61,7 +61,7 @@ fn rx_error<E>(e: Error<E>) -> DriverRxError {
     }
 }
 
-// PD §§7.32.1–3, Table 7.11: independent three-bit counters and duplicate
+// PD §7.32.1, Table 7.12: independent three-bit counters and duplicate
 // detection for each SOP*. A received ID need not equal our transmit ID.
 #[derive(Clone, Copy, Default)]
 struct Ids {
@@ -93,7 +93,7 @@ pub(super) struct Link {
 
 impl Link {
     fn new(start: CableStart, primary: Ids, report: &CableReport) -> Self {
-        // PD Tables 6.33–34, 6.36, 6.43; PD2 Tables 6-19, 6-23.
+        // PD Tables 6.33–34, 6.36, 6.47, 6.49.
         // Bit 3 of a *passive* VDO is not SOP″ Controller Present.
         let [vdm, id, _, _, cable, ..] = report.objects;
         let active = (id >> 27) & 7 == 4;
@@ -149,7 +149,7 @@ impl Handoff {
     }
 }
 
-// PD2 Table 6-32: maximum tVDMSenderResponse, in milliseconds.
+// Legacy VDM response timeout for PD2 compatibility, in milliseconds.
 const PD2_VDM_MS: u64 = 30;
 
 enum Outcome<T> {
@@ -218,7 +218,7 @@ impl<B: GatedBus, P: Platform> Sink<B, P> {
             2
         };
         let message = identity::request(revision, ids.next);
-        // PD Table 7.9; PD2 Table 6-32 limits tVDMSenderResponse to 30 ms.
+        // PD Table 7.10: use the 50 ms tVDMSenderResponse maximum for PD3.
         let timeout = if revision == 1 {
             PD2_VDM_MS
         } else {
@@ -275,7 +275,7 @@ impl<B: GatedBus, P: Platform> Sink<B, P> {
         if !link.supports(query) || !handoff.allowed(&self.platform) {
             return Err(Discarded);
         }
-        // PD §7.31.11.4, Table 7.9; PD2 Table 6-32. Conservatively
+        // PD §7.31.11.4, Table 7.10. Conservatively
         // hold all cable queries for tVDMBusy, not just the same command.
         const BUSY_MS: u64 = 50;
         if self.inbox[0].is_some()
@@ -476,7 +476,7 @@ impl<B: GatedBus, P: Platform> Sink<B, P> {
         if sent == Start::Deferred {
             return Ok(Outcome::Deferred);
         }
-        // PD §§7.32.2–3: spend the ID on submission. A failure after
+        // PD §7.32.1.1: spend the ID on submission. A failure after
         // this point retires the link; no reuse of an uncertain ID.
         ids.next = (ids.next + 1) & 7;
         // PD §§7.31.2, 7.31.11.1: time from the matching GoodCRC,
@@ -504,7 +504,7 @@ impl<B: GatedBus, P: Platform> Sink<B, P> {
                     self.enqueue(frame)?;
                 } else if frame.sop() != rx_sop
                     || frame.header() & (1 << 8) == 0
-                    // PD Table 7.5, §7.32.3: only the port initiates a
+                    // PD Table 7.5, §7.32.1.2: only the port initiates a
                     // cable Soft_Reset. Never drop it as a duplicate ID 0.
                     || crate::transport::soft_reset(frame.header())
                 {

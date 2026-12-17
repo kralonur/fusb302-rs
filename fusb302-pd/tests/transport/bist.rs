@@ -55,7 +55,7 @@ impl Platform for Host {
     }
 }
 
-// PD §§6.4.3, 9.2.26.4.1.1: SOP BIST, one BDO, mode 0101.
+// PD §§6.4.3, 9.2.28.1.1: SOP BIST, one BDO, mode 0101.
 // CRC32 over a3 11 00 00 00 50, little endian.
 const REQUEST: &[Step] = &[
     Read(0x3e, &[0, 1, 0x83, 8, 0x10]),

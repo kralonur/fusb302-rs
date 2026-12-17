@@ -42,7 +42,7 @@ pub enum FrameError {
     UnsupportedExtended,
     #[error("invalid extended message header")]
     InvalidExtended,
-    /// PD Table 6.48: chunk number 10..15. On RX, the complete packet
+    /// PD Table 6.57: chunk number 10..15. On RX, the complete packet
     /// was consumed and its CRC verified before reporting this error.
     #[error("out-of-range extended message chunk number")]
     InvalidChunkNumber,
@@ -102,7 +102,7 @@ impl<'a> Frame<'a> {
     }
 }
 
-// PD R3.2 V1.2 Tables 6.2–6.4: GoodCRC is a control message (not
+// PD R3.3 V1.0 Tables 6.2–6.4: GoodCRC is a control message (not
 // extended, zero objects), type 1. Ignore role, revision and MessageID.
 const EXTENDED: u16 = 1 << 15;
 const OBJECT_COUNT: u16 = 0x7000;
@@ -171,10 +171,10 @@ fn validate_message(message: &[u8]) -> Result<u16, FrameError> {
     if body.len != data.len() {
         return Err(FrameError::InvalidLength);
     }
-    // PD Table 6.48, Figure 6.1: transmit zero padding only.
+    // PD Table 6.57, Figure 6.1: transmit zero padding only.
     if let Some(layout) = body.layout? {
         // Reserved fields are ignored on RX, but the sender must clear
-        // them (PD glossary, Tables 6.3 and 6.48: NDO and extended bit 9).
+        // them (PD glossary, Tables 6.3 and 6.57: NDO and extended bit 9).
         const RESERVED: u8 = 1 << 1;
         let view = layout.view(data);
         if data[1] & RESERVED != 0

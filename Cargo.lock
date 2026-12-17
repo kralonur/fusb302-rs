@@ -108,8 +108,8 @@ checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 
 [[package]]
 name = "usbpd-traits"
-version = "2.1.0"
-source = "git+https://github.com/kralonur/usbpd?rev=714d82a71269d744ab0dba531b58970cb118a7fb#714d82a71269d744ab0dba531b58970cb118a7fb"
+version = "3.0.0"
+source = "git+https://github.com/kralonur/usbpd?rev=599547121e8ca0eee1ba776de86ede92dcee4a4f#599547121e8ca0eee1ba776de86ede92dcee4a4f"
 dependencies = [
  "thiserror",
 ]

@@ -1,4 +1,4 @@
-//! PD Tables 6.33–34, 6.43, 7.5 and §8.7.1.2. Only SOP′ discovers
+//! PD Tables 6.33–34, 6.47, 7.5 and §8.7.1.2. Only SOP′ discovers
 //! modes. SOP″ has separate IDs and only its own reset and Status here.
 //! Packet CRCs calculated independently with Python zlib.crc32.
 use super::*;
@@ -77,7 +77,7 @@ fn authorization_must_cover_the_whole_query_and_cancellation_keeps_the_session_c
 #[test]
 fn a_full_page_can_end_with_a_separate_zero_vdo_and_retires_old_modes() {
     run(async {
-        // PD §8.6.2, PD2 Figure 6-9: SVIDs 1..12, then just the terminator.
+        // PD §8.6.2, Figure 6.6: SVIDs 1..12, then just the terminator.
         let mut script = discover_active();
         script.extend(
             [
@@ -148,7 +148,7 @@ fn a_full_page_can_end_with_a_separate_zero_vdo_and_retires_old_modes() {
 #[test]
 fn manufacturer_info_is_chunked_and_timeout_retires_only_cable_access() {
     run(async {
-        // PD Tables 6.56–57, §6.5.1.1: target and reference zero.
+        // PD Tables 6.65–66, §6.5.1.1: target and reference zero.
         let mut script = discover_active();
         script.extend(
             [
@@ -226,7 +226,7 @@ fn only_the_advertised_mode_can_be_queried_and_the_version_is_retained() {
             START,
             &[SVIDS, SENT],
             ACK1,
-            ACTIVE, // Duplicate ID 0, not a reply to SVIDs (PD §7.32.3).
+            ACTIVE, // Duplicate ID 0, not a reply to SVIDs (PD §7.32.1.2).
             &[
                 RECEIVED,
                 RX,
@@ -294,8 +294,8 @@ fn only_the_advertised_mode_can_be_queried_and_the_version_is_retained() {
 #[test]
 fn pd2_cable_uses_legacy_svdm_and_restores_pd3_retries_even_on_nak() {
     run(async {
-        // PD Tables 6.1, 7.11; PD2 Tables 6-19, 6-34. The port pair stays
-        // at PD3 and gates each TX, but the plug uses 1.0 SVDMs and 3 retries.
+        // The port pair stays at PD3 and gates each TX (PD Table 6.1, §7.2).
+        // For PD2 plug compatibility use SVDM 1.0 and three retries.
         const LEGACY: &[Step] = &[IDLE, Write(&[9, 7]), Read(9, &[7]), ALLOW];
         const NORMAL: &[Step] = &[Write(&[7, 0]), Read(7, &[0]), RETRIES, VERIFY];
         let script = [

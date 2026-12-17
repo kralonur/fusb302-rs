@@ -63,7 +63,7 @@ pub trait Platform {
     /// Confirm Ready, fixed PDO 1 and measured vSafe5V, and arm an
     /// independent carrier cutoff that survives cancellation or I²C
     /// failure. Only grant if entry within 300 ms of the request GoodCRC
-    /// and a 30–60 ms carrier are guaranteed (PD §7.31.6, Table 7.9).
+    /// and a 30–60 ms carrier are guaranteed (PD §7.31.6, Table 7.10).
     fn arm_bist_cutoff(&mut self) -> bool {
         false
     }
@@ -358,7 +358,7 @@ impl<B: GatedBus, P: Platform> Driver for Sink<B, P> {
     }
 
     async fn transmit_hard_reset(&mut self) -> Result<(), DriverTxError> {
-        // PD §7.31.10.1, Table 7.9; DS Table 12. Expiry counts as sent
+        // PD §7.31.10.1, Table 7.10; DS Table 12. Expiry counts as sent
         // to the policy engine, not proof of signaling or a VBUS transition.
         const COMPLETE_MS: u64 = 5;
         self.require_ready().await;

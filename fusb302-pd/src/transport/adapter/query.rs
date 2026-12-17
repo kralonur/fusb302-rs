@@ -1,4 +1,4 @@
-//! Cable follow-ups. PD: USB PD R3.2 V1.2; PD2: R2.0 V1.3.
+//! Cable follow-ups. PD: USB PD R3.3 V1.0.
 
 use crate::{ExtendedKind, Frame};
 
@@ -28,7 +28,7 @@ pub enum CableReply {
         vdos: [u32; 6],
         count: u8,
     },
-    /// Cable SDB (PD Table 6.52), not the seven-byte SOP status.
+    /// Cable SDB (PD Table 6.61), not the seven-byte SOP status.
     Status {
         /// 0 = unsupported, 1 = below 2 °C, otherwise degrees Celsius.
         temperature: u8,
@@ -51,7 +51,7 @@ pub enum CableReply {
     Timeout,
 }
 
-// PD Table 6.33, §§6.4.12.4–5; PD2 Table 6-19, §§6.4.4.3.2–3.
+// PD Table 6.33, §§6.4.12.4–5.
 const DISCOVER_SVIDS: u32 = 0xff00_8002;
 fn discover_modes(svid: u16) -> u32 {
     (u32::from(svid) << 16) | 0x8003
@@ -60,10 +60,10 @@ fn discover_modes(svid: u16) -> u32 {
 impl CableQuery {
     pub(super) fn timeout_ms(self) -> u64 {
         match self {
-            // tVDMSenderResponse: PD Table 7.9 (24–50 ms). The transport
-            // applies a shorter timeout for PD2 (Table 6-32, 24–30 ms).
+            // tVDMSenderResponse: PD Table 7.10 (24–50 ms). The transport
+            // applies a shorter timeout for PD2 compatibility.
             Self::Svids | Self::Modes(_) => usbpd_traits::VDM_RESPONSE_MS,
-            // tSenderResponse, PD Table 7.9.
+            // tSenderResponse, PD Table 7.10.
             _ => usbpd_traits::SENDER_RESPONSE_MS,
         }
     }
@@ -71,7 +71,7 @@ impl CableQuery {
     pub(super) fn request(self, revision: u8, id: u8, svdm: u32) -> ([u8; 6], usize) {
         debug_assert!(id < 8 && matches!(revision, 1 | 2));
         debug_assert!(revision == 2 || (matches!(self, Self::Svids | Self::Modes(_)) && svdm == 0));
-        // PD Tables 6.2, 6.4–5, 6.47–48, 6.56. Manufacturer targets the plug
+        // PD Tables 6.2, 6.4–5, 6.56–57, 6.65. Manufacturer targets the plug
         // (target/ref = 0/0), chunk zero, Data Size 2. Port sender bit = 0.
         let (kind, data, len) = match self {
             Self::Status | Self::SecondStatus => (0x12, 0, 2),
@@ -111,8 +111,8 @@ impl CableQuery {
                 frame.data().try_into().ok()?,
             ))),
             (Self::Status | Self::SecondStatus, 0x8002) => {
-                // PD Table 6.52, NOT Table 6.51. Ignore additional fields
-                // per Table 6.48, even when the sender supplies a larger SDB.
+                // PD Table 6.61, NOT Table 6.60. Ignore additional fields
+                // per Table 6.57, even when the sender supplies a larger SDB.
                 let [temperature, flags, ..] = block(&frame)? else {
                     return None;
                 };
@@ -122,7 +122,7 @@ impl CableQuery {
                 })
             }
             (Self::Manufacturer, 0x8007) => {
-                // PD Table 6.57: VID, PID, 0–21 characters and a required NUL.
+                // PD Table 6.66: VID, PID, 0–21 characters and a required NUL.
                 let [a, b, c, d, string @ ..] = block(&frame)? else {
                     return None;
                 };
@@ -152,7 +152,7 @@ fn block<'a>(frame: &Frame<'a>) -> Option<&'a [u8]> {
 fn discovery_reply(data: &[u8], command: u32, svdm: u32) -> Option<CableReply> {
     let (header, objects) = data.split_first_chunk::<4>()?;
     let vdm = u32::from_le_bytes(*header);
-    // PD Table 6.33, §8.5.1; PD2 Table 6-19. Ignore object position and
+    // PD Table 6.33, §8.5.1. Ignore object position and
     // bit 5, normalize major 10b/11b to 2.x. Minor is reserved for 1.0.
     let version = if vdm & 0x6000 == 0 {
         0
@@ -180,7 +180,7 @@ fn discovery_reply(data: &[u8], command: u32, svdm: u32) -> Option<CableReply> {
             count: words.len() as u8,
         });
     }
-    // PD Table 6.46, §8.6.2; PD2 Fig. 6-9: high SVID first. Only a full
+    // PD Table 6.55, §8.6.2, Fig. 6.6: high SVID first. Only a full
     // page may omit termination. An exact multiple of 12 ends in a zero VDO
     // on its own page; only the caller knows whether this is a continuation.
     let mut ids = [0; 12];

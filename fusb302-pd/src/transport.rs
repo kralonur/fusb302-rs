@@ -319,7 +319,7 @@ impl<B: I2c> Transport<B> {
             if self.draining && status.status0 & status0::ACTIVITY == 0 {
                 received = match read_nonempty(&mut self.device, buffer).await {
                     Ok(frame) => Some(frame),
-                    // PD Table 6.48: ignore only after the entire packet
+                    // PD Table 6.57: ignore only after the entire packet
                     // and CRC have been checked. Keep draining next poll.
                     Err(ReadError::Frame(FrameError::InvalidChunkNumber)) => None,
                     Err(ReadError::Bus(e)) => return Err(Error::Bus(e)),
@@ -452,8 +452,8 @@ impl<B: GatedBus> Transport<B> {
         if is_good_crc(header) || (soft_reset(header) && header & ID != 0) {
             return Err(Error::InvalidTx);
         }
-        // PD Table 6.2: revision bits 7:6. PD2 V1.3 Table 6-34 and
-        // PD3 Table 7.11 count retries *after* the first packet (DS Table 25).
+        // PD Table 6.2: revision bits 7:6. Use two retries for PD3 (PD Table 7.12)
+        // and three for PD2 compatibility, excluding the first packet (DS Table 25).
         let retries = match (header >> 6) & 3 {
             1 => Retries::Three,
             2 => Retries::Two,

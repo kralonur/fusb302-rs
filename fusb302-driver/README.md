@@ -105,7 +105,8 @@ GoodCRC. Both `set_control0()` and `set_transmitter()` reject combining
 AUTO_PRE and AUTO_CRC with `RouteError::AutoPreamble` before writing
 (DS p. 11, Tables 19, 22). Enable the corresponding SOP* filter for
 automatic responses beyond SOP. The GoodCRC revision defaults to 01
-(DS Table 19; USB PD R3.2 V1.2 §6.1.3). For legacy 00 use
+(DS Table 19; [USB PD R3.3 V1.0](https://www.usb.org/document-library/usb-power-delivery)
+§6.1.3). For legacy 00 use
 `set_transmitter_with_revision()` with `GoodCrcRevision::Rev1`. Encodings
 10 and 11 are prohibited. This field does not rewrite outgoing messages.
 
