@@ -1,10 +1,8 @@
 //! Strict bus scripts: no extra command (in particular no SEND_HARD_RESET).
+use super::adapter::RECOVER;
 use super::{ALLOW, Bus, Context, IDLE, RX, Read, Step, Suspend, Waker, Write, pin, run, session};
-use fusb302_pd::{
-    arbitration::Access,
-    transport::{Error, Platform, Sink},
-};
-use usbpd_traits::{Driver, DriverTxError};
+use fusb302_pd::transport::{Error, Platform, Sink};
+use pd_phy::{Phy, TxError};
 
 #[derive(Default)]
 struct Host {
@@ -16,15 +14,15 @@ struct Host {
 }
 
 impl Platform for Host {
-    fn now_ms(&self) -> u64 {
-        self.ms
+    fn now(&self) -> pd_phy::Instant {
+        pd_phy::Instant::from_millis(self.ms)
     }
     async fn wait(&mut self) {
         assert!(self.armed && !self.stopped);
         self.ms += 1;
     }
-    fn access(&self, _: &[u8]) -> Access {
-        panic!("no packet TX")
+    fn vbus_matches(&self, _: fusb302_driver::Status, _: bool) -> bool {
+        panic!("no VBUS wait")
     }
     fn on_halt(&mut self) {
         self.stopped = true;
@@ -50,7 +48,7 @@ impl Platform for Host {
     }
     fn disarm_bist_cutoff(&mut self) {
         assert!(self.armed);
-        assert_eq!(self.ms, 45);
+        assert!(matches!(self.ms, 0 | 45));
         self.armed = false;
     }
 }
@@ -72,7 +70,7 @@ async fn requested(script: &[Step], authorize: bool) -> Sink<Bus<'_>, Host> {
             ..Host::default()
         },
     );
-    assert_eq!(port.receive(&mut [0; 6]).await.unwrap(), 6);
+    assert_eq!(pin!(port.phy()).receive(&mut [0; 6]).await.unwrap().len, 6);
     port
 }
 
@@ -92,15 +90,15 @@ const START: &[Step] = &[
     ALLOW,
     Write(&[6, 0x25]),
 ];
-const STOP: &[Step] = &[Write(&[7, 0]), CONFIG, OFF, MASKS, ALLOW, Write(&[0x0c, 2])];
+const STOP: &[Step] = &[Write(&[7, 0]), CONFIG, OFF, MASKS, ALLOW];
 
 #[test]
 fn requires_both_request_and_authorization() {
     run(async {
         let mut port = requested(REQUEST, false).await;
         assert!(matches!(
-            port.transmit_bist_carrier().await,
-            Err(DriverTxError::Discarded)
+            pin!(port.phy()).transmit_bist_carrier().await,
+            Err(TxError::Discarded)
         ));
         assert!(!port.halted());
         let mut unrequested = Sink::new(
@@ -111,8 +109,8 @@ fn requires_both_request_and_authorization() {
             },
         );
         assert!(matches!(
-            unrequested.transmit_bist_carrier().await,
-            Err(DriverTxError::Discarded)
+            pin!(unrequested.phy()).transmit_bist_carrier().await,
+            Err(TxError::Discarded)
         ));
         assert!(unrequested.into_parts().1.authorize);
     });
@@ -121,51 +119,110 @@ fn requires_both_request_and_authorization() {
 #[test]
 fn nominal_carrier_stops_with_local_reset_and_retains_flags() {
     run(async {
-        let script = [REQUEST, START, STOP, &[Read(0x3e, &[4, 0, 0x83, 0x28, 0])]].concat();
+        let script = [
+            REQUEST,
+            START,
+            STOP,
+            &[Read(0x3e, &[4, 0, 0x83, 0x28, 0])],
+            RECOVER,
+        ]
+        .concat();
         let mut port = requested(&script, true).await;
-        port.transmit_bist_carrier().await.unwrap();
-        assert!(port.halted());
+        pin!(port.phy()).transmit_bist_carrier().await.unwrap();
+        assert!(!port.halted());
         assert_eq!(port.take_flags(), [4, 1, 0x10]);
         let (device, host) = port.into_parts();
         assert!(device.into_inner().0.is_empty());
-        assert!(host.stopped && !host.armed);
+        assert!(!host.stopped && !host.armed);
         assert_eq!(host.ms, 45);
     });
 }
 
 #[test]
-fn received_hard_reset_preempts_start_and_remains_latched() {
+fn received_hard_reset_before_or_during_carrier_recovers_in_the_same_phy() {
+    for (start, stopped, ms) in [
+        ([&START[..5], &[HARD]].concat(), IDLE, 0),
+        (START.to_vec(), HARD, 45),
+    ] {
+        run(async {
+            let script = [REQUEST, &start, STOP, &[stopped], RECOVER, REQUEST].concat();
+            let mut port = requested(&script, true).await;
+            {
+                let mut phy = pin!(port.phy());
+                assert!(matches!(
+                    phy.transmit_bist_carrier().await,
+                    Err(TxError::HardReset)
+                ));
+                assert_eq!(phy.receive(&mut [0; 6]).await.unwrap().len, 6);
+            }
+            assert!(!port.halted());
+            assert_eq!(port.take_flags(), [1, 1, 0x10]);
+            let (device, host) = port.into_parts();
+            assert!(device.into_inner().0.is_empty());
+            assert!(!host.stopped && !host.armed);
+            assert_eq!(host.ms, ms);
+        });
+    }
+}
+
+#[test]
+fn refused_start_is_nonfatal_only_after_verified_shutdown() {
     run(async {
-        let script = [REQUEST, &START[..5], &[Read(0x3e, &[1, 0, 0x83, 0x28, 0])]].concat();
+        let script = [
+            REQUEST,
+            &START[..START.len() - 2],
+            &[Read(0x40, &[0x83, 0x20])],
+            STOP,
+            &[IDLE],
+            RECOVER,
+        ]
+        .concat();
         let mut port = requested(&script, true).await;
         assert!(matches!(
-            port.transmit_bist_carrier().await,
-            Err(DriverTxError::HardReset)
+            pin!(port.phy()).transmit_bist_carrier().await,
+            Err(TxError::Discarded)
         ));
-        assert!(port.halted());
-        assert_eq!(port.take_flags(), [1, 1, 0x10]);
+        assert!(!port.halted());
         let (device, host) = port.into_parts();
         assert!(device.into_inner().0.is_empty());
-        assert!(host.stopped && host.armed);
+        assert!(!host.armed && !host.stopped);
     });
 }
 
 #[test]
-fn refused_or_cancelled_start_or_unverified_stop_leaves_cutoff_armed() {
+fn cancelled_start_or_unverified_stop_leaves_cutoff_armed() {
     for tail in [
-        // TX no longer empty at the driver's final check: never pulse TX_START.
-        [&START[..START.len() - 2], &[Read(0x40, &[0x83, 0x20])]].concat(),
+        [
+            &START[..5],
+            &[HARD],
+            STOP,
+            &[IDLE],
+            &RECOVER[..3],
+            &[Suspend],
+        ]
+        .concat(),
+        [
+            &START[..5],
+            &[HARD],
+            &[Write(&[7, 0]), CONFIG, ON, MASKS, ALLOW],
+        ]
+        .concat(),
         [&START[..START.len() - 1], &[Suspend]].concat(),
         [START, &[Write(&[7, 0]), CONFIG, ON, MASKS, ALLOW]].concat(),
     ] {
         run(async {
             let script = [REQUEST, &tail].concat();
             let mut port = requested(&script, true).await;
-            assert!(
-                pin!(port.transmit_bist_carrier())
-                    .poll(&mut Context::from_waker(Waker::noop()))
-                    .is_pending()
-            );
+            let result = pin!(pin!(port.phy()).transmit_bist_carrier())
+                .poll(&mut Context::from_waker(Waker::noop()));
+            if matches!(tail.last(), Some(Suspend)) {
+                assert!(result.is_pending());
+            } else {
+                assert!(matches!(
+                    result,
+                    core::task::Poll::Ready(Err(TxError::Phy(_)))
+                ));
+            }
             assert!(port.halted());
             let (device, host) = port.into_parts();
             assert!(device.into_inner().0.is_empty());
@@ -203,8 +260,8 @@ fn test_data_requires_distinct_one_shot_request_and_permission() {
                 Err(Error::NotQuiescent)
             ));
             assert!(matches!(
-                port.transmit_bist_carrier().await,
-                Err(DriverTxError::Discarded)
+                pin!(port.phy()).transmit_bist_carrier().await,
+                Err(TxError::Discarded)
             ));
             assert!(!port.halted());
             assert_eq!(port.into_parts().1.authorize, authorize);
@@ -212,8 +269,8 @@ fn test_data_requires_distinct_one_shot_request_and_permission() {
         let script = [&REQUEST[..3], &[DATA]].concat();
         let mut port = requested(&script, true).await;
         assert!(matches!(
-            port.transmit_bist_carrier().await,
-            Err(DriverTxError::Discarded)
+            pin!(port.phy()).transmit_bist_carrier().await,
+            Err(TxError::Discarded)
         ));
         assert!(matches!(
             port.bist_test_data().await,
@@ -235,18 +292,40 @@ fn test_data_ignores_soft_reset_and_has_no_carrier_deadline() {
                 &[traffic; 301],
                 &[HARD],
                 TEST_OFF,
+                RECOVER,
             ]
             .concat();
             let mut port = requested(&script, true).await;
             port.bist_test_data().await.unwrap();
-            assert!(port.halted());
+            assert!(!port.halted());
             assert_eq!(port.take_flags(), [3, 1, 0x10]);
             let (device, host) = port.into_parts();
             assert!(device.into_inner().0.is_empty());
-            assert!(host.stopped && !host.armed);
+            assert!(!host.stopped && !host.armed);
             assert_eq!(host.ms, 301);
         });
     }
+}
+
+#[test]
+fn reset_before_test_data_enable_restarts_without_writing_bist_tmode() {
+    run(async {
+        let script = [
+            &REQUEST[..3],
+            &[DATA],
+            &TEST_ON[..4],
+            &[HARD],
+            RECOVER,
+            REQUEST,
+        ]
+        .concat();
+        let mut port = requested(&script, true).await;
+        assert!(matches!(port.bist_test_data().await, Err(Error::HardReset)));
+        assert_eq!(pin!(port.phy()).receive(&mut [0; 6]).await.unwrap().len, 6);
+        let (device, host) = port.into_parts();
+        assert!(device.into_inner().0.is_empty());
+        assert!(!host.stopped && !host.armed);
+    });
 }
 
 #[test]
@@ -266,7 +345,7 @@ fn test_data_aborts_on_lost_supervision_or_vbus_even_if_level_recovers() {
                     ..Host::default()
                 },
             );
-            port.receive(&mut [0; 6]).await.unwrap();
+            pin!(port.phy()).receive(&mut [0; 6]).await.unwrap();
             assert!(matches!(
                 port.bist_test_data().await,
                 Err(Error::NotQuiescent)
@@ -283,7 +362,12 @@ fn test_data_aborts_on_lost_supervision_or_vbus_even_if_level_recovers() {
 fn test_data_rejects_unsafe_entry_or_uncertain_shutdown() {
     for tail in [
         vec![Read(1, &[0x91, 7, 0x21]), OFF, MASKS, ALLOW], // no AUTO_CRC
-        [&TEST_ON[..4], &[HARD]].concat(),
+        [
+            &TEST_ON[..4],
+            &[HARD],
+            &[Read(2, &[7, 0x25, 0x26, 0, 4, 0, 2, 0x25, 0, 15])],
+        ]
+        .concat(),
         [&TEST_ON[..5], &[Read(9, &[0x45])]].concat(), // pending command
         [&TEST_ON[..7], &[Read(9, &[5])]].concat(),
         [
@@ -306,7 +390,7 @@ fn test_data_rejects_unsafe_entry_or_uncertain_shutdown() {
 
 #[test]
 fn cancelled_test_data_notifies_and_never_retries() {
-    let steps = [TEST_ON, &[HARD], TEST_OFF].concat();
+    let steps = [TEST_ON, &[HARD], TEST_OFF, RECOVER].concat();
     for interrupted in 0..steps.len() {
         run(async {
             let script = [&REQUEST[..3], &[DATA], &steps[..interrupted], &[Suspend]].concat();

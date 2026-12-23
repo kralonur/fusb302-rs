@@ -186,10 +186,7 @@ fn manufacturer_info_is_chunked_and_timeout_retires_only_cable_access() {
             ]
             .concat(),
         );
-        script.extend(core::iter::repeat_n(
-            IDLE,
-            usbpd_traits::SENDER_RESPONSE_MS as usize - 1,
-        ));
+        script.extend(core::iter::repeat_n(IDLE, 30 - 1));
         script.extend_from_slice(RESTORE);
         let mut port = sink(&script, CableStart::Fresh);
         port.discover_cable(0, None).await.unwrap();

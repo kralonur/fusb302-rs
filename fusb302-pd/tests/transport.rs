@@ -1,11 +1,10 @@
 //! Script host-visible I²C operations (DS Figures 14–15). In particular,
 //! an unexpected FIFO access, second write or read-clear retry fails the test.
 use core::{
-    convert::Infallible,
     pin::pin,
     task::{Context, Poll, Waker},
 };
-use embedded_hal_async::i2c::{ErrorType, I2c, Operation};
+use embedded_hal_async::i2c::{ErrorKind, ErrorType, I2c, Operation};
 use fusb302_driver::{
     Address, Fusb302, Status,
     tx::{GatedBus, Sop},
@@ -22,19 +21,23 @@ mod adapter;
 mod bist;
 #[path = "transport/cable.rs"]
 mod cable;
+#[path = "transport/vconn.rs"]
+mod vconn;
 
 #[derive(Clone, Copy)]
 enum Step {
     Read(u8, &'static [u8]),
     Write(&'static [u8]),
+    Fail,
     Suspend,
+    Yield,
 }
 use Step::*;
 
 struct Bus<'a>(&'a [Step]);
 
 impl ErrorType for Bus<'_> {
-    type Error = Infallible;
+    type Error = ErrorKind;
 }
 
 impl I2c for Bus<'_> {
@@ -42,8 +45,21 @@ impl I2c for Bus<'_> {
         &mut self,
         address: u8,
         ops: &mut [Operation<'_>],
-    ) -> Result<(), Infallible> {
+    ) -> Result<(), ErrorKind> {
         assert_eq!(address, 0x24); // B10, DS Table 15.
+        if let [Yield, rest @ ..] = self.0 {
+            self.0 = rest;
+            let mut first = true;
+            core::future::poll_fn(|cx| {
+                if core::mem::take(&mut first) {
+                    cx.waker().wake_by_ref();
+                    Poll::Pending
+                } else {
+                    Poll::Ready(())
+                }
+            })
+            .await;
+        }
         let (step, rest) = self.0.split_first().expect("unexpected transaction");
         self.0 = rest;
         match (*step, ops) {
@@ -52,6 +68,7 @@ impl I2c for Bus<'_> {
                 out.copy_from_slice(reply);
             }
             (Write(expected), [Operation::Write(bytes)]) => assert_eq!(*bytes, expected),
+            (Fail, _) => return Err(ErrorKind::Bus),
             (Suspend, _) => core::future::pending().await,
             _ => panic!("unexpected operation"),
         }
@@ -66,7 +83,7 @@ impl GatedBus for Bus<'_> {
         reg: u8,
         allow: impl FnOnce(Status) -> bool,
         bytes: &[u8],
-    ) -> Result<bool, Infallible> {
+    ) -> Result<bool, ErrorKind> {
         let mut levels = [0; 2];
         self.write_read(address, &[reg], &mut levels).await?;
         let send = allow(Status {

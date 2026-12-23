@@ -1,40 +1,46 @@
-//! Sink adapter for the maintained usbpd-traits fork.
+//! Fixed-sink PHY for pd-stack-rs.
 
 mod bist;
 mod cable;
 mod identity;
 mod query;
+mod session;
+mod vconn;
 
-pub use cable::CableStart;
+pub use cable::{CableError, CableReport, CableStart, CableStatus};
 pub use query::{CableQuery, CableReply};
+pub use session::Session;
 
 use super::{Error, Start, State, Transport, Tx, fault};
 use crate::{
-    Frame, HEADER_BYTES, MAX_FRAME_BYTES, MAX_OBJECTS, OBJECT_BYTES, Sop, arbitration::Access,
+    Frame, HEADER_BYTES, MAX_FRAME_BYTES, MAX_OBJECTS, OBJECT_BYTES, Sop,
+    arbitration::{self, Access},
 };
-use core::future::{Future, pending};
+use core::future::Future;
 use fusb302_driver::{
     Fusb302,
-    register::{interrupta, status0},
+    register::{interrupta, status0, status1},
     tx::{self, GatedBus},
 };
-use usbpd_traits::{Driver, DriverRxError, DriverTxError};
+use pd_phy::{Instant, TxError, TxMode};
 
-/// Application context missing from the byte-oriented [Driver] interface.
+/// Application timing, power supervision and explicit test permissions.
 pub trait Platform {
-    /// Monotonic milliseconds, including time spent in I²C calls.
-    fn now_ms(&self) -> u64;
+    /// Use the policy engine's Embassy time domain, including time spent in I²C.
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
 
     /// Yield until a controller event or a short timer, whichever comes first.
     /// Must wake without an IRQ too (e.g. after 1 ms for the 5 ms reset timer).
     fn wait(&mut self) -> impl Future<Output = ()>;
 
-    /// Classify an authorized SOP message using the *current* contract and
-    /// AMS, not just its type. A Request can answer Source_Capabilities or
-    /// start a new exchange (PD §§7.2–7.3).
-    fn access(&self, message: &[u8]) -> Access;
+    /// Confirm measured vSafe5V when `present`, or below the disconnect
+    /// threshold otherwise. Neither follows from VBUSOK alone. Return false
+    /// for missing, stale or intermediate measurements.
+    fn vbus_matches(&self, status: fusb302_driver::Status, present: bool) -> bool;
 
-    /// Check VBUS at startup and inside the final SOP transmit gate.
+    /// Check VBUS inside the final SOP transmit gate.
     /// The default requires controller VBUSOK (DS Tables 10, 37, 39). For
     /// independent sensing or low PPS, use a current, contract-qualified
     /// measurement (TC Table 4-3). Fail closed on stale or missing evidence;
@@ -42,6 +48,30 @@ pub trait Platform {
     /// Does not replace continuous detach or fault supervision.
     fn vbus_present(&self, status: fusb302_driver::Status) -> bool {
         status.status0 & status0::VBUSOK != 0
+    }
+
+    /// Opt in only with an independent cutoff on detach, fault, Hard Reset,
+    /// task cancellation and error recovery. Meet the pd-phy VCONN timing
+    /// contract including ADC latency and bus time. No data-role swap.
+    const VCONN_SWAP: bool = false;
+
+    /// Authorize taking/retaining VCONN as a PD3 fixed-5V sink after
+    /// handoff. Supply the verified active CC and board-approved trip.
+    /// Must be live and non-blocking even inside the final bus gate.
+    fn vconn_route(&self) -> Option<(fusb302_driver::cc::Cc, fusb302_driver::cc::OverCurrent)> {
+        None
+    }
+
+    /// Fresh measured rail evidence, not a register echo. Off must be
+    /// below vRaReconnect and vVconnDischarge. Never accept a stale sample.
+    fn vconn_matches(&self, _enabled: bool) -> bool {
+        false
+    }
+
+    /// Authorize SOP″ only after the protocol has identified a second
+    /// controller on this active cable during this VCONN tenure.
+    fn second_plug(&self) -> bool {
+        false
     }
 
     /// Authorize cable access only while Ready as the DFP and VCONN
@@ -100,11 +130,12 @@ pub trait Platform {
     fn on_halt(&mut self);
 }
 
-// PD Table 6.2: Driver sees header and data, never the FIFO token or CRC.
+// PD Table 6.2: PHY sees header and data, never the FIFO token or CRC.
 struct Message {
+    sop: pd_phy::Sop,
     bytes: [u8; HEADER_BYTES + MAX_OBJECTS * OBJECT_BYTES],
-    len: usize,
-    observed_ms: u64,
+    len: u8,
+    acknowledged_at: Instant,
 }
 
 enum BistRequest {
@@ -117,24 +148,33 @@ impl Message {
         // PD Tables 6.2, 6.5, 6.23: non-extended SOP BIST, one BDO.
         // B27:0 are reserved and SHALL be ignored by the receiver.
         let header = u16::from_le_bytes([self.bytes[0], self.bytes[1]]);
-        if header & 0xf01f != 0x1003 || self.len != HEADER_BYTES + OBJECT_BYTES {
+        if self.sop != pd_phy::Sop::Sop
+            || header & 0xf01f != 0x1003
+            || usize::from(self.len) != HEADER_BYTES + OBJECT_BYTES
+        {
             return None;
         }
         match self.bytes[5] >> 4 {
-            0b0101 => Some(BistRequest::Carrier(self.observed_ms)),
-            0b1000 => Some(BistRequest::TestData(self.observed_ms)),
+            0b0101 => Some(BistRequest::Carrier(self.acknowledged_at.as_millis())),
+            0b1000 => Some(BistRequest::TestData(self.acknowledged_at.as_millis())),
             _ => None,
         }
     }
 
-    fn from_frame(frame: Frame<'_>, observed_ms: u64) -> Self {
+    fn from_frame(frame: Frame<'_>, acknowledged_at: Instant) -> Self {
+        let len = HEADER_BYTES + frame.data().len();
         let mut message = Self {
+            sop: match frame.sop() {
+                Sop::Cable => pd_phy::Sop::SopPrime,
+                Sop::CableDoublePrime => pd_phy::Sop::SopDoublePrime,
+                _ => pd_phy::Sop::Sop,
+            },
             bytes: [0; HEADER_BYTES + MAX_OBJECTS * OBJECT_BYTES],
-            len: HEADER_BYTES + frame.data().len(),
-            observed_ms,
+            len: len as u8,
+            acknowledged_at,
         };
         message.bytes[..HEADER_BYTES].copy_from_slice(&frame.header().to_le_bytes());
-        message.bytes[HEADER_BYTES..message.len].copy_from_slice(frame.data());
+        message.bytes[HEADER_BYTES..len].copy_from_slice(frame.data());
         message
     }
 }
@@ -142,17 +182,19 @@ impl Message {
 /// One attached sink session. Hardware handles GoodCRC and retry; the
 /// protocol layer owns SOP MessageIDs. Cable discovery and BIST need opt-in.
 ///
-/// Receive cancellation during an idle [Platform::wait] is safe. Cancellation
-/// during controller I/O or a submitted TX ends the session. Supervise the
-/// policy engine externally: the trait has no permanent-failure result.
+/// Pin the [Self::phy] session for use with a policy engine.
 pub struct Sink<B, P> {
     transport: Transport<B>,
     platform: P,
     // Two crossing SOP messages, matching the firmware's bounded queue.
     // Never overwrite an unconsumed frame.
     inbox: [Option<Message>; 2],
-    ack_ms: Option<u64>,
     bist_request: Option<BistRequest>,
+    terminal: bool,
+    pending_reset: bool,
+    response_to: Option<(pd_phy::Sop, u16, Instant)>,
+    vconn: Option<(fusb302_driver::cc::Cc, fusb302_driver::cc::OverCurrent)>,
+    far_filter: bool,
     cable_active: bool,
     cable: cable::Discovery,
 }
@@ -167,8 +209,12 @@ impl<B, P: Platform> Sink<B, P> {
             transport: Transport::new(device),
             platform,
             inbox: [None, None],
-            ack_ms: None,
             bist_request: None,
+            terminal: false,
+            pending_reset: false,
+            response_to: None,
+            vconn: None,
+            far_filter: false,
             cable_active: false,
             cable: cable::Discovery::New,
         }
@@ -190,202 +236,329 @@ impl<B, P: Platform> Sink<B, P> {
     }
 
     fn stop(&mut self) {
+        self.terminal = true;
         self.transport.state = State::Halted;
         self.platform.on_halt();
-    }
-
-    async fn require_ready(&mut self) {
-        if self.halted() {
-            // The fork loops on Discarded in receive_frame and hard_reset.
-            // Never spin in that loop or repeat an uncertain operation.
-            self.stop();
-            pending::<()>().await;
-        }
-    }
-
-    fn enqueue(&mut self, frame: Frame<'_>) -> Result<(), DriverRxError> {
-        // The trait cannot represent SOP′/SOP″. Never merge address spaces.
-        if frame.sop() != Sop::Partner || self.inbox[1].is_some() {
-            self.stop();
-            return Err(DriverRxError::Discarded);
-        }
-        let slot = usize::from(self.inbox[0].is_some());
-        self.inbox[slot] = Some(Message::from_frame(frame, self.platform.now_ms()));
-        Ok(())
     }
 }
 
 impl<B: GatedBus, P: Platform> Sink<B, P> {
-    async fn poll(&mut self) -> Result<Tx, DriverRxError> {
-        let mut buffer = [0; MAX_FRAME_BYTES];
-        let report = self
-            .transport
-            .poll(&mut buffer, || self.platform.now_ms())
-            .await
-            .map_err(|error| {
-                self.stop();
-                match error {
-                    Error::HardReset => DriverRxError::HardReset,
-                    _ => DriverRxError::Discarded,
-                }
-            })?;
-        if let Some(frame) = report.received {
-            self.enqueue(frame)?;
-        }
-        Ok(report.tx)
-    }
-
-    fn tx_error(&mut self, error: Error<B::Error>) -> DriverTxError {
-        self.stop();
-        match error {
-            Error::HardReset => DriverTxError::HardReset,
-            _ => DriverTxError::Discarded,
-        }
-    }
-}
-
-impl<B: GatedBus, P: Platform> Driver for Sink<B, P> {
-    const HAS_AUTO_GOOD_CRC: bool = true;
-    const HAS_AUTO_RETRY: bool = true;
-
-    fn sender_response_elapsed_ms(&self) -> u64 {
-        self.ack_ms
-            .map_or(0, |at| self.platform.now_ms().saturating_sub(at))
-    }
-
-    async fn wait_for_vbus(&mut self) {
-        self.bist_request = None;
-        self.require_ready().await;
-        loop {
-            // Non-destructive level check only; presence is not vSafe5V
-            // (DS Tables 10, 37, 39). Do not clear a pending Source_Capabilities.
+    /// Configure once before starting the PHY. Default is the standard CC
+    /// band and open-line check. Allow a millisecond for MDAC to settle.
+    pub async fn configure_sink_tx(
+        &mut self,
+        mut rule: arbitration::SinkTx,
+    ) -> Result<(), Error<B::Error>> {
+        self.require_ready()?;
+        if let Some(mdac) = rule.mdac {
+            // A cancelled change must never use the old classifier with
+            // a possibly new hardware threshold.
+            self.terminal = true;
             self.transport.state = State::Halted;
-            match self.transport.device.status().await {
-                Ok(status) if !fault(status) => {
-                    self.transport.state = State::Ready;
-                    if self.platform.vbus_present(status) {
-                        return;
-                    }
-                }
-                _ => {
-                    self.stop();
-                    pending::<()>().await;
-                }
+            if let Err(error) = self.transport.device.set_cc_threshold(mdac).await {
+                self.stop();
+                return Err(match error {
+                    fusb302_driver::cc::RouteError::Bus(e) => Error::Bus(e),
+                    _ => Error::RecoveryIncomplete,
+                });
             }
-            self.platform.wait().await;
-        }
-    }
-
-    async fn receive(&mut self, buffer: &mut [u8]) -> Result<usize, DriverRxError> {
-        self.bist_request = None;
-        self.require_ready().await;
-        loop {
-            if let Some(message) = self.inbox[0].take() {
-                self.inbox[0] = self.inbox[1].take();
-                // Discard a packet that cannot fit. Retaining it would make
-                // the fork retry forever with the same undersized buffer.
-                let out = buffer
-                    .get_mut(..message.len)
-                    .ok_or(DriverRxError::Discarded)?;
-                out.copy_from_slice(&message.bytes[..message.len]);
-                self.bist_request = message.bist_request();
-                return Ok(out.len());
-            }
-            self.poll().await?;
-            if self.inbox[0].is_none() {
+            let at = self.platform.now();
+            while self
+                .platform
+                .now()
+                .saturating_duration_since(at)
+                .as_millis()
+                < 1
+            {
                 self.platform.wait().await;
             }
+            self.terminal = false;
+            self.transport.state = State::Ready;
+        } else if self.transport.sink_tx.mdac.is_some() {
+            // The previous open-line threshold is not known here.
+            return Err(Error::NotQuiescent);
         }
+        rule.forget();
+        self.transport.sink_tx = rule;
+        Ok(())
     }
 
-    async fn transmit(&mut self, data: &[u8]) -> Result<(), DriverTxError> {
-        self.bist_request = None;
-        self.require_ready().await;
-        let access = self.platform.access(data);
-        let deferred = match access {
-            Access::ResponseOrContinuation => DriverTxError::Discarded,
-            _ => DriverTxError::Deferred,
-        };
-        if self.inbox[0].is_some() {
-            return Err(deferred);
+    fn require_ready(&mut self) -> Result<(), Error<B::Error>> {
+        if self.halted() {
+            self.stop();
+            return Err(Error::Halted);
         }
-        match self
-            .transport
-            .start_with_vbus(
-                tx::Sop::Partner,
-                data,
-                access,
-                || self.platform.now_ms(),
-                |s| self.platform.vbus_present(s),
-            )
-            .await
+        Ok(())
+    }
+
+    fn enqueue(&mut self, frame: Frame<'_>, at: Instant) -> Result<(), Error<B::Error>> {
+        if self.inbox[1].is_some()
+            || (frame.sop() == Sop::CableDoublePrime && !self.far_filter)
+            || (frame.sop() != Sop::Partner
+                && (!self.plug_ready(frame.sop()) || frame.header() & 0x120 != 0x100))
         {
-            Ok(Start::Submitted) => {}
-            Ok(Start::Deferred) => return Err(deferred),
-            Err(error) => return Err(self.tx_error(error)),
+            return Err(Error::UnexpectedRx);
         }
-        loop {
-            match self.poll().await {
-                Ok(Tx::Acknowledged { at_ms }) => {
-                    self.ack_ms = Some(at_ms);
-                    return Ok(());
+        let slot = usize::from(self.inbox[0].is_some());
+        self.inbox[slot] = Some(Message::from_frame(frame, at));
+        Ok(())
+    }
+
+    // Do not repeat a possibly executed command. Re-establish a verified
+    // boundary instead. A peer reset is still reported to the engine.
+    async fn restart(&mut self) -> Result<(), Error<B::Error>> {
+        self.inbox = [None, None];
+        self.response_to = None;
+        self.bist_request = None;
+        self.cable = cable::Discovery::New;
+        let mut reset = false;
+        if P::VCONN_SWAP && self.vconn.is_some() {
+            // A second reset during discharge doesn't excuse verification.
+            for attempt in 0..2 {
+                match self.power_off().await {
+                    Ok(()) => break,
+                    Err(Error::HardReset) if attempt == 0 => reset = true,
+                    Err(Error::Bus(e)) => {
+                        self.stop();
+                        return Err(Error::Bus(e));
+                    }
+                    Err(_) => {
+                        self.stop();
+                        return Err(Error::RecoveryIncomplete);
+                    }
                 }
-                Ok(Tx::Waiting) => self.platform.wait().await,
-                Ok(Tx::NotAcknowledged) => return Err(DriverTxError::NotAcknowledged),
-                Err(DriverRxError::HardReset) => return Err(DriverTxError::HardReset),
-                // A crossing SOP is queued for receive. Unlike Deferred, our
-                // interrupted packet may already have been on the wire.
-                Ok(Tx::Interrupted | Tx::Idle) | Err(DriverRxError::Discarded) => {
-                    return Err(DriverTxError::Discarded);
-                }
+            }
+        }
+        let result = self.transport.recover_attached().await;
+        if reset && result.is_ok() {
+            return Err(Error::HardReset);
+        }
+        if !matches!(result, Ok(()) | Err(Error::HardReset)) {
+            self.stop();
+        }
+        result
+    }
+
+    async fn recover_error(&mut self, error: Error<B::Error>) -> Result<(), Error<B::Error>> {
+        if matches!(error, Error::Bus(_)) {
+            self.stop();
+            return Err(error);
+        }
+        if matches!(error, Error::HardReset) {
+            self.restart().await?;
+            return Err(Error::HardReset);
+        }
+        // Successful readback, not the number of malformed peer packets,
+        // decides whether this controller can continue. Preserve the stack's
+        // VCONN tenure across local FIFO recovery.
+        if P::VCONN_SWAP
+            && let Some((cc, _)) = self.vconn
+        {
+            return self.recover_powered(cc).await;
+        }
+        self.restart().await
+    }
+
+    async fn poll(&mut self) -> Result<(Tx, Instant), Error<B::Error>> {
+        let mut buffer = [0; MAX_FRAME_BYTES];
+        let mut at = Instant::from_ticks(0);
+        let transmitting = matches!(self.transport.state, State::Waiting(_));
+        let report = self
+            .transport
+            .poll(&mut buffer, || {
+                at = self.platform.now();
+                at.as_millis()
+            })
+            .await;
+        let result = report.and_then(|report| {
+            if let Some(frame) = report.received {
+                self.enqueue(frame, at)?;
+            }
+            Ok(report.tx)
+        });
+        match result {
+            Ok(tx) => Ok((tx, at)),
+            Err(error) => {
+                self.recover_error(error).await?;
+                Ok((
+                    if transmitting {
+                        Tx::NotAcknowledged
+                    } else {
+                        Tx::Idle
+                    },
+                    at,
+                ))
             }
         }
     }
 
-    async fn discover_cable(
+    async fn tx_error(
         &mut self,
-        next_tx_id: u8,
-        last_rx_id: Option<u8>,
-    ) -> Result<usbpd_traits::CableReport, DriverRxError> {
+        error: Error<B::Error>,
+        unsent: Option<TxMode>,
+    ) -> TxError<Error<B::Error>> {
+        match self.recover_error(error).await {
+            // Only a known unqueued AMS start can retain its MessageID.
+            Ok(()) if unsent == Some(TxMode::StartAms) => TxError::Deferred,
+            Ok(()) => TxError::NoGoodCrc,
+            Err(error) => session::tx_error(error),
+        }
+    }
+
+    // Discarded promises an SOP frame, not merely a late cable reply.
+    fn displaced(&self, mode: TxMode) -> TxError<Error<B::Error>> {
+        if self.inbox[0]
+            .as_ref()
+            .is_some_and(|m| m.sop == pd_phy::Sop::Sop)
+        {
+            TxError::Discarded
+        } else if mode == TxMode::StartAms {
+            TxError::Deferred
+        } else {
+            TxError::NoGoodCrc
+        }
+    }
+
+    async fn send(
+        &mut self,
+        sop: Sop,
+        data: &[u8],
+        mode: TxMode,
+    ) -> Result<Instant, TxError<Error<B::Error>>> {
         self.bist_request = None;
-        self.require_ready().await;
-        self.discover(next_tx_id, last_rx_id).await
+        if self.inbox[0].is_some() {
+            return Err(self.displaced(mode));
+        }
+        if sop != Sop::Partner && !self.plug_ready(sop) {
+            return Err(TxError::InvalidFrame);
+        }
+        if sop == Sop::CableDoublePrime && !self.far_filter {
+            self.transport.state = State::Halted;
+            if let Err(e) = self.filters(true, true).await {
+                return Err(self.tx_error(e, Some(mode)).await);
+            }
+            self.transport.state = State::Ready;
+        }
+        let access = match mode {
+            TxMode::Normal => Access::ResponseOrContinuation,
+            TxMode::StartAms => Access::StartPd3Contract,
+        };
+        let began = self.platform.now();
+        let response = self.response_to.take().and_then(|(address, header, at)| {
+            (mode == TxMode::Normal
+                && matches!(
+                    (address, sop),
+                    (pd_phy::Sop::Sop, Sop::Partner)
+                        | (pd_phy::Sop::SopPrime, Sop::Cable)
+                        | (pd_phy::Sop::SopDoublePrime, Sop::CableDoublePrime)
+                )
+                && arbitration::is_response_to(header, data))
+            .then_some(at)
+        });
+        // Includes time spent in policy, bus acquisition and register setup.
+        let late = |now: Instant| {
+            response.is_some_and(|at| {
+                now.saturating_duration_since(at).as_millis() >= arbitration::REPLY_LIMIT_MS
+            })
+        };
+        loop {
+            if late(self.platform.now()) {
+                return Err(TxError::NoGoodCrc);
+            }
+            // Before the final gate, only RX evidence can defer submission.
+            // At the gate, activity or power loss alone does not imply a frame.
+            let mut check_rx = true;
+            let mut powered = true;
+            match self
+                .transport
+                .start_with_vbus(
+                    sop,
+                    data,
+                    access,
+                    || self.platform.now().as_millis(),
+                    |s| {
+                        check_rx = s.status1 & status1::RX_EMPTY == 0;
+                        powered = self.platform.vbus_present(s)
+                            && (sop == Sop::Partner
+                                || (self.platform.vbus_matches(s, true)
+                                    && vconn::allowed(&self.platform, self.vconn, sop)));
+                        powered && !late(self.platform.now())
+                    },
+                )
+                .await
+            {
+                Ok(Start::Submitted) => break,
+                Ok(Start::Deferred) => {
+                    // Discarded consumes a MessageID and promises the stack a
+                    // packet on its next receive. Verify and queue it first.
+                    if check_rx {
+                        self.poll().await.map_err(session::tx_error)?;
+                        if self.inbox[0].is_some() {
+                            return Err(self.displaced(mode));
+                        }
+                    }
+                    if mode == TxMode::StartAms {
+                        return Err(TxError::Deferred);
+                    }
+                    let waited = self.platform.now().saturating_duration_since(began);
+                    if !powered || waited.as_millis() >= arbitration::LINE_BUSY_MS {
+                        return Err(TxError::NoGoodCrc);
+                    }
+                    self.platform.wait().await;
+                }
+                Err(Error::InvalidTx | Error::Frame(_) | Error::Encode(_)) => {
+                    return Err(TxError::InvalidFrame);
+                }
+                Err(error) => return Err(self.tx_error(error, Some(mode)).await),
+            }
+        }
+        let mut ack = None;
+        loop {
+            let (tx, at) = self.poll().await.map_err(session::tx_error)?;
+            match tx {
+                Tx::Acknowledged { .. } => return Ok(ack.unwrap_or(at)),
+                Tx::Waiting => {
+                    // A matching GoodCRC can precede I_TXSENT by several polls.
+                    if matches!(&self.transport.state, State::Waiting(p) if p.good_crc_ms.is_some())
+                    {
+                        ack.get_or_insert(at);
+                    }
+                    self.platform.wait().await;
+                }
+                Tx::NotAcknowledged => return Err(TxError::NoGoodCrc),
+                Tx::Interrupted => return Err(self.displaced(TxMode::Normal)),
+                Tx::Idle => return Err(self.tx_error(Error::UnexpectedTx, None).await),
+            }
+        }
     }
 
-    async fn transmit_bist_carrier(&mut self) -> Result<(), DriverTxError> {
-        self.require_ready().await;
-        self.carrier().await
+    async fn transmit_hard_reset(&mut self) -> Result<(), TxError<Error<B::Error>>> {
+        if let Err(error) = self.signal_reset().await {
+            return Err(self.tx_error(error, None).await);
+        }
+        self.restart().await.map_err(session::tx_error)
     }
 
-    async fn transmit_hard_reset(&mut self) -> Result<(), DriverTxError> {
+    async fn signal_reset(&mut self) -> Result<(), Error<B::Error>> {
         // PD §7.31.10.1, Table 7.10; DS Table 12. Expiry counts as sent
         // to the policy engine, not proof of signaling or a VBUS transition.
         const COMPLETE_MS: u64 = 5;
-        self.require_ready().await;
+        self.inbox = [None, None];
         self.transport.state = State::Halted;
         // Reject stale I_HARDSENT before issuing the self-clearing command
         // (DS Tables 25, 35). No SinkTxOK gate for a Hard Reset.
-        let _ = self
-            .transport
-            .events(None)
-            .await
-            .map_err(|e| self.tx_error(e))?;
+        let _ = self.transport.events(None).await?;
         self.transport
             .device
             .send_hard_reset()
             .await
-            .map_err(|e| self.tx_error(Error::Bus(e)))?;
-        let began = self.platform.now_ms();
+            .map_err(Error::Bus)?;
+        let began = self.platform.now().as_millis();
         loop {
-            let irq = self
-                .transport
-                .read_irq()
-                .await
-                .map_err(|e| self.tx_error(e))?;
+            let irq = self.transport.read_irq().await?;
             if irq.a & interrupta::I_HARDSENT != 0
-                || self.platform.now_ms().saturating_sub(began) >= COMPLETE_MS
+                || self.platform.now().as_millis().saturating_sub(began) >= COMPLETE_MS
             {
-                self.stop();
                 return Ok(());
             }
             self.platform.wait().await;

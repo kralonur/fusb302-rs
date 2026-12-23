@@ -1,11 +1,9 @@
 //! One-shot SOP BIST Carrier and Test Data modes (PD §§9.2.28.1–2).
 
 use super::{
-    BistRequest, DriverTxError, Error, GatedBus, Platform, Sink, State, fault, interrupta, pending,
-    status0,
+    BistRequest, Error, GatedBus, Platform, Sink, State, TxError, fault, interrupta, status0,
 };
 use fusb302_driver::{
-    Reset,
     control::Control1,
     register::{interrupt, status1},
 };
@@ -17,34 +15,40 @@ const NOMINAL_MS: u64 = 45;
 const MAX_MS: u64 = 60;
 
 impl<B: GatedBus, P: Platform> Sink<B, P> {
-    pub(super) async fn carrier(&mut self) -> Result<(), DriverTxError> {
+    pub(super) async fn carrier(&mut self) -> Result<(), TxError<Error<B::Error>>> {
         let Some(BistRequest::Carrier(request)) = self.bist_request.take() else {
-            return Err(DriverTxError::Discarded);
+            return Err(TxError::Discarded);
         };
         // Software observation is later than GoodCRC. Reject stale requests
         // here, but only the platform can bound the unobserved wire latency.
-        let armed = self.platform.now_ms();
-        if self.inbox[0].is_some()
+        let armed = self.platform.now().as_millis();
+        if self.vconn.is_some()
+            || self.inbox[0].is_some()
             || self.transport.reset_pending
             || armed.saturating_sub(request) >= ENTRY_MS
             || !self.platform.arm_bist_cutoff()
         {
-            return Err(DriverTxError::Discarded);
+            return Err(TxError::Discarded);
         }
 
         // No await before poisoning the session. Neither a dropped future nor
         // an uncertain I²C command may cancel the independent cutoff or retry.
         self.transport.state = State::Halted;
-        let result = {
-            let guard = BistGuard(self);
-            guard.0.run_carrier(request, armed).await
-        };
-        match result {
+        let guard = BistGuard(self);
+        let result = match guard.0.run_carrier(request, armed).await {
             Ok(()) => Ok(()),
-            Err(Error::HardReset) => Err(DriverTxError::HardReset),
-            // Driver's Discarded means *not sent*. The carrier may still be
-            // running; leave recovery to the notified supervisor.
-            Err(_) => pending().await,
+            Err(Error::Bus(e)) => return Err(TxError::Phy(Error::Bus(e))),
+            Err(Error::HardReset) => Err(TxError::HardReset),
+            // Entry was refused before TX_START. Do not report a harmless
+            // discard until BIST is off and the controller is verified.
+            Err(_) => Err(TxError::Discarded),
+        };
+        let reset = guard.0.stop_carrier(armed).await.map_err(TxError::Phy)?;
+        guard.0.platform.disarm_bist_cutoff();
+        if reset {
+            Err(TxError::HardReset)
+        } else {
+            result
         }
     }
 
@@ -77,7 +81,7 @@ impl<B: GatedBus, P: Platform> Sink<B, P> {
         {
             return Err(Error::NotQuiescent);
         }
-        let now = self.platform.now_ms();
+        let now = self.platform.now().as_millis();
         if now.saturating_sub(request) >= ENTRY_MS
             || now.saturating_sub(armed) >= MAX_MS - NOMINAL_MS
         {
@@ -88,43 +92,53 @@ impl<B: GatedBus, P: Platform> Sink<B, P> {
         if !device.start_bist_carrier().await.map_err(Error::Bus)? {
             return Err(Error::NotQuiescent);
         }
-        let started = self.platform.now_ms();
-        while self.platform.now_ms().saturating_sub(started) < NOMINAL_MS
-            && self.platform.now_ms().saturating_sub(armed) < MAX_MS
+        let started = self.platform.now().as_millis();
+        while self.platform.now().as_millis().saturating_sub(started) < NOMINAL_MS
+            && self.platform.now().as_millis().saturating_sub(armed) < MAX_MS
         {
             self.platform.wait().await;
         }
+        Ok(())
+    }
+
+    // Even an interrupt before TX_START can leave BIST_MODE2 set.
+    async fn stop_carrier(&mut self, armed: u64) -> Result<bool, Error<B::Error>> {
+        let device = &mut self.transport.device;
         device
             .set_control1(Control1::default())
             .await
             .map_err(Error::Bus)?;
         let stopped = device.snapshot().await.map_err(Error::Bus)?;
-        if stopped.control[1] & SETTINGS != 0 || fault(stopped.status) {
+        if stopped.control[1] & 0x73 != 0 || fault(stopped.status) {
             return Err(Error::RecoveryIncomplete);
         }
         // PE_SNK_Transition_to_default: local PD_RESET only (DS Table 28).
         // Preserve interrupt evidence; TX completion for BIST is unspecified.
-        device.reset(Reset::PdLogic).await.map_err(Error::Bus)?;
-        let irq = self.transport.read_irq().await?;
-        if irq.a & interrupta::I_HARDSENT != 0 {
-            return Err(Error::UnexpectedTx);
-        }
-        if self.platform.now_ms().saturating_sub(armed) >= MAX_MS {
+        if self.platform.now().as_millis().saturating_sub(armed) >= MAX_MS {
             return Err(Error::Timeout);
         }
-        self.platform.disarm_bist_cutoff();
-        Ok(())
+        let reset = match self.transport.read_irq().await {
+            Err(Error::HardReset) => true,
+            Err(Error::Bus(e)) => return Err(Error::Bus(e)),
+            Ok(irq) if irq.a & interrupta::I_HARDSENT != 0 => return Err(Error::UnexpectedTx),
+            _ => false,
+        };
+        match self.restart().await {
+            Ok(()) => Ok(reset),
+            Err(Error::HardReset) => Ok(true),
+            Err(error) => Err(error),
+        }
     }
 
-    /// Opt in immediately after `Driver::receive` delivers a policy-approved
+    /// Opt in immediately after `Phy::receive` delivers a policy-approved
     /// Test Data BDO. Not invoked by the trait. Returns `Ok` only after tester
     /// Hard Reset and verified shutdown; transition the sink to default then.
     /// No carrier timer applies (PD §§6.4.3.1, 7.31.6, 9.2.28.2.1).
     ///
-    /// A refusal before arming performs no I/O. Once armed, *every* exit
-    /// ends this session. On error or cancellation the independent supervisor
-    /// stays armed: quiesce, clear and verify BIST_TMODE, recover and reconcile
-    /// policy before reuse. Inspect `take_flags` even on failed cleanup.
+    /// A refusal before arming performs no I/O. After a tester reset, verify
+    /// shutdown and restart the attached controller. On uncertain shutdown or
+    /// cancellation the independent supervisor stays armed: quiesce and verify
+    /// BIST_TMODE before reuse. Inspect `take_flags` even on failed cleanup.
     pub async fn bist_test_data(&mut self) -> Result<(), Error<B::Error>> {
         if self.halted() {
             return Err(Error::Halted);
@@ -132,7 +146,8 @@ impl<B: GatedBus, P: Platform> Sink<B, P> {
         let Some(BistRequest::TestData(observed)) = self.bist_request.take() else {
             return Err(Error::NotQuiescent);
         };
-        if self.inbox[0].is_some()
+        if self.vconn.is_some()
+            || self.inbox[0].is_some()
             || self.transport.reset_pending
             || !self.platform.arm_bist_test_data(observed)
         {
@@ -140,9 +155,16 @@ impl<B: GatedBus, P: Platform> Sink<B, P> {
         }
         self.transport.state = State::Halted;
         let guard = BistGuard(self);
-        guard.0.run_test_data().await?;
-        guard.0.platform.disarm_bist_test_data();
-        Ok(())
+        let result = match guard.0.run_test_data().await {
+            // Preempted before BIST_TMODE was set, or shut down and verified.
+            result @ (Ok(()) | Err(Error::HardReset)) => result,
+            Err(e) => return Err(e),
+        };
+        match guard.0.restart().await {
+            Ok(()) | Err(Error::HardReset) => guard.0.platform.disarm_bist_test_data(),
+            Err(e) => return Err(e),
+        }
+        result
     }
 
     async fn run_test_data(&mut self) -> Result<(), Error<B::Error>> {
@@ -217,6 +239,9 @@ struct BistGuard<'a, B, P: Platform>(&'a mut Sink<B, P>);
 
 impl<B, P: Platform> Drop for BistGuard<'_, B, P> {
     fn drop(&mut self) {
-        self.0.stop();
+        // Only a complete, verified restart can put the transport back in Ready.
+        if !self.0.terminal && !matches!(self.0.transport.state, State::Ready) {
+            self.0.stop();
+        }
     }
 }
