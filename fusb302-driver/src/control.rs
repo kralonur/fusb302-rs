@@ -327,7 +327,8 @@ impl<B: I2c> Fusb302<B> {
     /// on Hard Reset (VCONN must be off). For a local FIFO error only,
     /// an independently supervised VCONN source may pass the active CC and
     /// whether SOP″ reception is enabled (SOP′ is mandatory in this case).
-    /// Never rewrites SWITCHES0 or re-enables lost power.
+    /// Never rewrites SWITCHES0 or re-enables lost power. The power role may be
+    /// either: it only fills a bit of the GoodCRC, which is Cable Plug on SOP′.
     /// False means unsafe route or readback. Also check IRQs and live rails.
     pub async fn restart_pd(
         &mut self,
@@ -349,7 +350,7 @@ impl<B: I2c> Fusb302<B> {
         if !matches!(pin, 1 | 2)
             || !route_ok
             || cfg[0] & pin == 0
-            || cfg[1] & 0x84 != register::AUTO_CRC
+            || cfg[1] & register::AUTO_CRC == 0
             || cfg[2] & 0x40 != 0
             || cfg[4] & 2 != 0
             || cfg[5] & 0x70 != 0
