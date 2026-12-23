@@ -810,6 +810,21 @@ fn recovery_keeps_a_packet_that_arrives_after_the_flush() {
 }
 
 #[test]
+fn recovery_accepts_the_source_power_role() {
+    run(async {
+        // As for a sink that answers as the cable plug: the bit is Cable Plug on SOP′.
+        const PLUG: Step = Read(2, &[7, 0xa5, 0x26, 0, 4, 0, 2, 5, 0, 15]);
+        let mut script = vec![Read(0x3e, &[0, 0, 0x83, 0x28, 2]), PLUG];
+        script.extend_from_slice(&RECOVER[1..5]);
+        script.extend([PLUG, COMPLETE, MORE, RX, ACCEPT, ACCEPT_CRC]);
+        let mut port = sink(&script);
+        let mut buf = [0; 30];
+        assert_eq!(pin!(port.phy()).receive(&mut buf).await.unwrap().len, 2);
+        assert!(!port.halted() && port.into_parts().0.into_inner().0.is_empty());
+    });
+}
+
+#[test]
 fn response_expiry_or_power_loss_is_not_a_phantom_rx_or_a_halt() {
     run(async {
         for (status, attempts, elapsed) in [
