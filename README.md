@@ -41,4 +41,13 @@ Run `bash tools/check-rust.sh` with stable Rust, rustfmt, Clippy and the
 [hardware validation checklist](fusb302-pd/README.md#hardware-validation)
 before relying on timing, electrical behavior or automatic responses.
 
+## Footprint
+
+`bash tools/footprint.sh` links one transmit and one receive through the
+sink adapter for `thumbv7em-none-eabihf`, without an executor, board or
+policy engine. It needs `llvm-size`. With rustc 1.100.1, `opt-level=s` and
+fat LTO: 20,624 bytes of flash, no static RAM and 1,096 bytes for the whole
+exchange future. An exchange with two crossing packets takes 18 I²C
+transactions.
+
 Licensed under either [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE).
