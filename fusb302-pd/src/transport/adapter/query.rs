@@ -62,9 +62,9 @@ impl CableQuery {
         match self {
             // tVDMSenderResponse: PD Table 7.10 (24–50 ms). The transport
             // applies a shorter timeout for PD2 compatibility.
-            Self::Svids | Self::Modes(_) => usbpd_traits::VDM_RESPONSE_MS,
+            Self::Svids | Self::Modes(_) => super::cable::VDM_RESPONSE_MS,
             // tSenderResponse, PD Table 7.10.
-            _ => usbpd_traits::SENDER_RESPONSE_MS,
+            _ => super::cable::SENDER_RESPONSE_MS,
         }
     }
 

@@ -6,16 +6,46 @@ use super::{
 };
 use crate::cable::{FIRST_PLUG, PARTNER, SECOND_PLUG};
 use crate::transport::{ID, State};
+use CableError::Discarded;
 use fusb302_driver::{
     Power, Snapshot,
     control::{Control1, Control3, Retries},
     register::status0,
 };
-use usbpd_traits::{
-    CableReport, CableStatus,
-    DriverRxError::{self, Discarded},
-    SENDER_RESPONSE_MS, VDM_RESPONSE_MS,
-};
+
+// PD §§7.31.2, 7.31.11.1, Table 7.10.
+pub(super) const SENDER_RESPONSE_MS: u64 = 30;
+pub(super) const VDM_RESPONSE_MS: u64 = 50;
+
+/// Failure of an exclusive cable handoff. Check [Sink::halted] before reuse.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CableError {
+    HardReset,
+    Discarded,
+}
+
+/// Result of one Discover Identity attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CableStatus {
+    Identity,
+    Nak,
+    Busy,
+    Timeout,
+    Deferred,
+}
+
+/// Raw identity response and the unchanged partner MessageID state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CableReport {
+    pub status: CableStatus,
+    /// First `count` objects are valid, including the VDM header.
+    pub objects: [u32; 7],
+    pub count: u8,
+    /// Cable revision, 1 for PD2 and 2 for PD3.
+    pub revision: u8,
+    pub next_tx_id: u8,
+    pub last_rx_id: Option<u8>,
+}
 
 /// Known SOP′ state at the start of an authorized, single discovery attempt.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,9 +84,9 @@ fn configured(snapshot: &Snapshot) -> bool {
         && snapshot.status.status0 & status0::VBUSOK != 0
 }
 
-fn rx_error<E>(e: Error<E>) -> DriverRxError {
+fn rx_error<E>(e: Error<E>) -> CableError {
     match e {
-        Error::HardReset => DriverRxError::HardReset,
+        Error::HardReset => CableError::HardReset,
         _ => Discarded,
     }
 }
@@ -159,11 +189,18 @@ enum Outcome<T> {
 }
 
 impl<B: GatedBus, P: Platform> Sink<B, P> {
-    pub(super) async fn discover(
+    /// Exclusive, platform-authorized SOP′ handoff, outside a running policy engine.
+    pub async fn discover_cable(
         &mut self,
         next_tx_id: u8,
         last_rx_id: Option<u8>,
-    ) -> Result<CableReport, DriverRxError> {
+    ) -> Result<CableReport, CableError> {
+        self.bist_request = None;
+        self.require_ready().map_err(rx_error)?;
+        if self.vconn.is_some() {
+            // Do not mix the engine's plug MessageIDs with this handoff.
+            return Err(Discarded);
+        }
         let mut report = CableReport {
             status: CableStatus::Deferred,
             objects: [0; 7],
@@ -192,7 +229,7 @@ impl<B: GatedBus, P: Platform> Sink<B, P> {
         Ok(report)
     }
 
-    fn finish_handoff<T>(&mut self, result: Result<T, DriverRxError>) -> Result<T, DriverRxError> {
+    fn finish_handoff<T>(&mut self, result: Result<T, CableError>) -> Result<T, CableError> {
         if result.is_err() {
             self.stop();
         }
@@ -204,7 +241,7 @@ impl<B: GatedBus, P: Platform> Sink<B, P> {
         &mut self,
         handoff: Handoff,
         report: &mut CableReport,
-    ) -> Result<(), DriverRxError> {
+    ) -> Result<(), CableError> {
         if !self.open(handoff).await? {
             return Ok(());
         }
@@ -249,7 +286,7 @@ impl<B: GatedBus, P: Platform> Sink<B, P> {
     }
 
     /// Issue one explicitly authorized query after a successful
-    /// `Driver::discover_cable`. No automatic retries or mode entry.
+    /// `Sink::discover_cable`. No automatic retries or mode entry.
     /// Query modes for a nonzero SVID on the most recent page before moving
     /// to the next one. Continue while `more` is true (PD §§8.6.2–3).
     /// A lost GoodCRC can cause a repeated page (§8.6.2.1). Deduplicate
@@ -259,7 +296,7 @@ impl<B: GatedBus, P: Platform> Sink<B, P> {
     /// may have succeeded). A timeout retires cable access for this session.
     /// Unsupported requests are rejected before I/O. A failed or cancelled
     /// handoff requires supervision; filters may still be enabled.
-    pub async fn query_cable(&mut self, query: CableQuery) -> Result<CableReply, DriverRxError> {
+    pub async fn query_cable(&mut self, query: CableQuery) -> Result<CableReply, CableError> {
         self.bist_request = None;
         if self.halted() {
             self.stop();
@@ -281,7 +318,7 @@ impl<B: GatedBus, P: Platform> Sink<B, P> {
         if self.inbox[0].is_some()
             || link
                 .busy_ms
-                .is_some_and(|t| self.platform.now_ms().saturating_sub(t) < BUSY_MS)
+                .is_some_and(|t| self.platform.now().as_millis().saturating_sub(t) < BUSY_MS)
         {
             return Ok(CableReply::Deferred);
         }
@@ -294,7 +331,7 @@ impl<B: GatedBus, P: Platform> Sink<B, P> {
         &mut self,
         handoff: Handoff,
         query: CableQuery,
-    ) -> Result<CableReply, DriverRxError> {
+    ) -> Result<CableReply, CableError> {
         if !self.open(handoff).await? {
             return Ok(CableReply::Deferred);
         }
@@ -356,7 +393,7 @@ impl<B: GatedBus, P: Platform> Sink<B, P> {
                 }
                 _ => {}
             },
-            CableReply::Busy => link.busy_ms = Some(self.platform.now_ms()),
+            CableReply::Busy => link.busy_ms = Some(self.platform.now().as_millis()),
             _ => {}
         }
         self.cable = Discovery::Identified(link);
@@ -369,7 +406,7 @@ impl<B: GatedBus, P: Platform> Sink<B, P> {
         &mut self,
         handoff: Handoff,
         ids: &mut Ids,
-    ) -> Result<Option<u8>, DriverRxError> {
+    ) -> Result<Option<u8>, CableError> {
         const RESET: [u8; 2] = [0x8d, 0]; // PD Tables 6.2, 6.4: PD3 Soft_Reset, ID 0.
         match self
             .exchange(handoff, ids, &RESET, SENDER_RESPONSE_MS, |frame| {
@@ -384,7 +421,7 @@ impl<B: GatedBus, P: Platform> Sink<B, P> {
         }
     }
 
-    async fn open(&mut self, handoff: Handoff) -> Result<bool, DriverRxError> {
+    async fn open(&mut self, handoff: Handoff) -> Result<bool, CableError> {
         let snapshot = self
             .transport
             .device
@@ -406,7 +443,7 @@ impl<B: GatedBus, P: Platform> Sink<B, P> {
         Ok(true)
     }
 
-    async fn restore(&mut self, handoff: Handoff, revision: u8) -> Result<(), DriverRxError> {
+    async fn restore(&mut self, handoff: Handoff, revision: u8) -> Result<(), CableError> {
         self.filter(PARTNER).await?;
         if revision == 1 {
             self.transport
@@ -429,7 +466,7 @@ impl<B: GatedBus, P: Platform> Sink<B, P> {
     }
 
     // DS Table 23: never enable both plugs or a debug address.
-    async fn filter(&mut self, settings: Control1) -> Result<(), DriverRxError> {
+    async fn filter(&mut self, settings: Control1) -> Result<(), CableError> {
         let device = &mut self.transport.device;
         device.set_control1(settings).await.map_err(|_| Discarded)?;
         if !device
@@ -449,7 +486,7 @@ impl<B: GatedBus, P: Platform> Sink<B, P> {
         message: &[u8],
         timeout_ms: u64,
         parse: impl Fn(crate::Frame<'_>) -> Option<T>,
-    ) -> Result<Outcome<T>, DriverRxError> {
+    ) -> Result<Outcome<T>, CableError> {
         if !handoff.allowed(&self.platform) {
             return Err(Discarded);
         }
@@ -466,7 +503,7 @@ impl<B: GatedBus, P: Platform> Sink<B, P> {
                 tx_sop,
                 message,
                 Access::StartPd3Contract,
-                || self.platform.now_ms(),
+                || self.platform.now().as_millis(),
                 // Recheck independent authorization after any bus contention.
                 // The cable path still requires a fixed 5 V supply and VBUSOK.
                 |s| s.status0 & status0::VBUSOK != 0 && handoff.allowed(&self.platform),
@@ -488,12 +525,16 @@ impl<B: GatedBus, P: Platform> Sink<B, P> {
                 return Err(Discarded);
             }
             let mut buffer = [0; MAX_FRAME_BYTES];
+            let mut observed = pd_phy::Instant::from_ticks(0);
             let event = self
                 .transport
-                .poll(&mut buffer, || self.platform.now_ms())
+                .poll(&mut buffer, || {
+                    observed = self.platform.now();
+                    observed.as_millis()
+                })
                 .await
                 .map_err(rx_error)?;
-            let now = self.platform.now_ms();
+            let now = self.platform.now().as_millis();
             if let Tx::Acknowledged { at_ms } = event.tx {
                 ack = Some(at_ms);
             }
@@ -501,7 +542,7 @@ impl<B: GatedBus, P: Platform> Sink<B, P> {
                 if frame.sop() == Sop::Partner {
                     // PD §7.3: queue SOP untouched. Resolve any already
                     // submitted TX before returning ownership to policy.
-                    self.enqueue(frame)?;
+                    self.enqueue(frame, observed).map_err(rx_error)?;
                 } else if frame.sop() != rx_sop
                     || frame.header() & (1 << 8) == 0
                     // PD Table 7.5, §7.32.1.2: only the port initiates a

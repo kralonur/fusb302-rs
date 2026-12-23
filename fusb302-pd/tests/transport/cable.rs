@@ -1,10 +1,9 @@
-//! Exclusive Discover Identity handoff at the fork's Driver boundary.
+//! Exclusive Discover Identity handoff outside the SOP policy engine.
 use super::*;
-use fusb302_pd::{
-    arbitration::Access,
-    transport::{CableQuery, CableReply, CableStart, Platform, Sink},
-};
-use usbpd_traits::{CableStatus, Driver, DriverRxError, VDM_RESPONSE_MS};
+use fusb302_pd::transport::{CableError, CableStatus};
+use fusb302_pd::transport::{CableQuery, CableReply, CableStart, Platform, Sink};
+use pd_phy::Phy;
+const VDM_RESPONSE_MS: u64 = 50;
 
 #[path = "cable/queries.rs"]
 mod queries;
@@ -33,8 +32,8 @@ struct Host {
 }
 
 impl Platform for Host {
-    fn now_ms(&self) -> u64 {
-        self.ms
+    fn now(&self) -> pd_phy::Instant {
+        pd_phy::Instant::from_millis(self.ms)
     }
     async fn wait(&mut self) {
         if self.suspend {
@@ -42,8 +41,8 @@ impl Platform for Host {
         }
         self.ms += 1;
     }
-    fn access(&self, _: &[u8]) -> Access {
-        panic!("no SOP TX")
+    fn vbus_matches(&self, _: fusb302_driver::Status, _: bool) -> bool {
+        panic!("no VBUS wait")
     }
     fn on_halt(&mut self) {}
     fn allow_cable_query(&self, _: CableQuery) -> bool {
@@ -238,7 +237,7 @@ fn refuses_unauthorized_or_wrong_role_and_verifies_restore_after_defer() {
             let mut port = sink(&script, CableStart::Fresh);
             let result = port.discover_cable(0, None).await;
             if fail {
-                assert!(matches!(result, Err(DriverRxError::Discarded)));
+                assert!(matches!(result, Err(CableError::Discarded)));
             } else {
                 assert_eq!(result.unwrap().status, CableStatus::Deferred);
             }
@@ -302,7 +301,7 @@ fn partner_preempts_cable_without_being_lost_or_reported_as_unsent() {
         let report = port.discover_cable(1, None).await.unwrap();
         assert_eq!(report.status, CableStatus::Timeout);
         let mut buf = [0; 2];
-        assert_eq!(port.receive(&mut buf).await.unwrap(), 2);
+        assert_eq!(pin!(port.phy()).receive(&mut buf).await.unwrap().len, 2);
         assert_eq!(buf, [0x83, 1]);
         assert!(port.into_parts().0.into_inner().0.is_empty());
     });

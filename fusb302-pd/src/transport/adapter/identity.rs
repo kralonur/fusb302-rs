@@ -1,7 +1,7 @@
 //! SOP′ Discover Identity wire format. PD: USB PD R3.3 V1.0.
 
+use super::cable::{CableReport, CableStatus};
 use crate::{Frame, Sop};
-use usbpd_traits::{CableReport, CableStatus};
 
 // PD Tables 6.2, 6.5. On SOP′ bit 8 identifies
 // the sender, not its power role. Bit 5 is reserved even for a DFP.

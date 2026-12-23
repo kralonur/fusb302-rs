@@ -2,11 +2,15 @@
 //! AMS classification and a monotonic millisecond clock. No software retries.
 
 mod adapter;
-pub use adapter::{CableQuery, CableReply, CableStart, Platform, Sink};
+pub use adapter::{
+    CableError, CableQuery, CableReply, CableReport, CableStart, CableStatus, Platform, Session,
+    Sink,
+};
 
 use crate::{
-    Frame, FrameError, MAX_FRAME_BYTES, ReadError, Sop, arbitration::Access, is_good_crc,
-    read_nonempty, validate_message,
+    Frame, FrameError, MAX_FRAME_BYTES, ReadError, Sop,
+    arbitration::{Access, SinkTx},
+    is_good_crc, read_nonempty, validate_message,
 };
 use embedded_hal_async::i2c::I2c;
 use fusb302_driver::{
@@ -37,6 +41,8 @@ pub enum Error<E> {
     Frame(#[from] FrameError),
     #[error(transparent)]
     Encode(#[from] tx::EncodeError),
+    #[error("unexpected address or receive queue full")]
+    UnexpectedRx,
     #[error("invalid sink transmit header")]
     InvalidTx,
     #[error("a transmission is already pending")]
@@ -182,6 +188,7 @@ pub struct Transport<B> {
     reset_pending: bool,
     reset_seen: bool,
     flags: [u8; 3],
+    sink_tx: SinkTx,
 }
 
 impl<B> Transport<B> {
@@ -197,6 +204,7 @@ impl<B> Transport<B> {
             reset_pending: false,
             reset_seen: false,
             flags: [0; 3],
+            sink_tx: SinkTx::default(),
         }
     }
 
@@ -222,6 +230,56 @@ fn fault(status: Status) -> bool {
 }
 
 impl<B: I2c> Transport<B> {
+    /// Restart PD on a known attached sink route (VCONN, toggle and BIST off).
+    /// Unlike [recover], this keeps Rd, the selected CC and hardware GoodCRC.
+    /// Interrupt evidence remains available via [Self::take_flags]. A packet
+    /// that arrives after the flush stays queued for the next poll. A new
+    /// Hard Reset during recovery is reported with the transport ready.
+    pub fn recover_attached(&mut self) -> impl Future<Output = Result<(), Error<B::Error>>> {
+        self.recover_route(None, |_| true)
+    }
+
+    async fn recover_route(
+        &mut self,
+        powered: Option<(fusb302_driver::cc::Cc, bool)>,
+        rails_valid: impl FnOnce(Status) -> bool,
+    ) -> Result<(), Error<B::Error>> {
+        self.state = State::Halted;
+        self.sink_tx.forget();
+        if !self.device.restart_pd(powered).await.map_err(Error::Bus)? {
+            return Err(Error::RecoveryIncomplete);
+        }
+        let irq = self.device.take_interrupts().await.map_err(Error::Bus)?;
+        self.flags[0] |= irq.a;
+        self.flags[1] |= irq.b;
+        self.flags[2] |= irq.main;
+        let reset = irq.a & interrupta::I_HARDRST != 0;
+        if irq.status.status1 & status1::TX_EMPTY == 0
+            || fault(irq.status)
+            || irq.a & interrupta::I_OCP_TEMP != 0
+            || irq.main & interrupt::I_ALERT != 0
+            || (!reset && !rails_valid(irq.status))
+        {
+            return Err(Error::RecoveryIncomplete);
+        }
+        // The peer may repeat its packet right after the flush. Its interrupts
+        // are consumed here, so remember to read it.
+        self.draining = irq.status.status1 & status1::RX_EMPTY == 0
+            || irq.main & interrupt::I_CRC_CHK != 0
+            || irq.b & interruptb::I_GCRCSENT != 0;
+        if reset && self.draining {
+            // Nothing from before a Hard Reset may reach the policy.
+            self.device.flush_rx().await.map_err(Error::Bus)?;
+        }
+        self.reset_seen = false;
+        self.reset_pending = false;
+        self.state = State::Ready;
+        if reset {
+            return Err(Error::HardReset);
+        }
+        Ok(())
+    }
+
     // DS Tables 35–39: read-clear IRQs can coalesce. Reset/fault/collision
     // outrank successful delivery; never treat I_CRC_CHK as CRC proof.
     async fn sample_irq(&mut self) -> Result<Interrupts, Error<B::Error>> {
@@ -229,6 +287,15 @@ impl<B: I2c> Transport<B> {
         self.flags[0] |= irq.a;
         self.flags[1] |= irq.b;
         self.flags[2] |= irq.main;
+        // An IRQ can reveal a break in the quiet interval between samples.
+        if irq.a != 0
+            || irq.b != 0
+            || irq.main != 0
+            || !Access::ResponseOrContinuation.allowed(irq.status)
+            || !self.sink_tx.ng(irq.status)
+        {
+            self.sink_tx.forget();
+        }
         if irq.a & interrupta::I_HARDRST != 0 {
             return Err(Error::HardReset);
         }
@@ -289,7 +356,7 @@ impl<B: I2c> Transport<B> {
 
     /// Consume fresh events and at most one completed frame. Poll until idle
     /// after an IRQ, and periodically while waiting (even without an IRQ).
-    /// The clock is sampled after I/O, in the same time domain as `start`.
+    /// Sample the clock immediately after IRQ observation, before draining RX.
     /// A failed or cancelled poll leaves the transport halted.
     pub async fn poll<'a>(
         &mut self,
@@ -304,6 +371,7 @@ impl<B: I2c> Transport<B> {
             State::Waiting(tx) => Some(tx),
         };
         let irq = self.events(pending.as_ref()).await?;
+        let now = now_ms();
         let mut received = None;
         let mut status = irq.status;
         if self.draining {
@@ -331,7 +399,6 @@ impl<B: I2c> Transport<B> {
         if self.reset_pending && !rx_pending {
             return Err(Error::MissingReset);
         }
-        let now = now_ms();
         let reset = received.as_ref().is_some_and(|f| soft_reset(f.header()));
         if reset {
             self.reset_seen = !self.reset_pending;
@@ -346,7 +413,8 @@ impl<B: I2c> Transport<B> {
             }
             received = None;
         }
-        let tx = if let Some(mut tx) = pending {
+        // Borrow in place: moving Pending here keeps a second copy across flush_tx.
+        let tx = if let Some(tx) = pending.as_mut() {
             tx.collision |= irq.main & interrupt::I_COLLISION != 0;
             if tx.collision && tx.good_crc_ms.is_some() {
                 return Err(Error::Collision);
@@ -380,7 +448,7 @@ impl<B: I2c> Transport<B> {
             } else if expired {
                 return Err(Error::Timeout);
             } else {
-                self.state = State::Waiting(tx);
+                self.state = State::Waiting(pending.ok_or(Error::UnexpectedTx)?);
                 return Ok(Report {
                     received,
                     tx: Tx::Waiting,
@@ -408,7 +476,7 @@ impl<B: GatedBus> Transport<B> {
         sop: tx::Sop,
         message: &[u8],
         access: Access,
-        now_ms: impl FnOnce() -> u64,
+        now_ms: impl Fn() -> u64,
     ) -> Result<Start, Error<B::Error>> {
         self.start_with_vbus(sop, message, access, now_ms, |status| {
             status.status0 & status0::VBUSOK != 0
@@ -424,7 +492,7 @@ impl<B: GatedBus> Transport<B> {
         sop: tx::Sop,
         message: &[u8],
         access: Access,
-        now_ms: impl FnOnce() -> u64,
+        now_ms: impl Fn() -> u64,
         vbus_present: impl FnOnce(Status) -> bool,
     ) -> Result<Start, Error<B::Error>> {
         match self.state {
@@ -496,7 +564,13 @@ impl<B: GatedBus> Transport<B> {
             .device
             .submit_if(&packet, |s| {
                 late_fault = fault(s);
-                access.allowed_with_vbus(s, vbus_present(s))
+                let present = vbus_present(s);
+                if access == Access::StartPd3Contract {
+                    self.sink_tx.qualify(s, present, now_ms())
+                } else {
+                    self.sink_tx.forget();
+                    access.allowed_with_vbus(s, present)
+                }
             })
             .await
             .map_err(Error::Bus)?;
@@ -507,6 +581,7 @@ impl<B: GatedBus> Transport<B> {
             self.state = State::Ready;
             return Ok(Start::Deferred);
         }
+        self.sink_tx.forget();
         self.state = State::Waiting(Pending::new(sop, header, now_ms()));
         Ok(Start::Submitted)
     }

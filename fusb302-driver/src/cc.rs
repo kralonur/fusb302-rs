@@ -178,6 +178,19 @@ impl<B: I2c> Fusb302<B> {
         })
     }
 
+    /// Change only MDAC on a manually selected CC line. Does not re-route
+    /// CC or TX. Wait for the comparator to settle before using COMP.
+    pub async fn set_cc_threshold(&mut self, threshold: Dac) -> Result<(), RouteError<B::Error>> {
+        let [switches, tx, measure] = self.manual_route().await?;
+        let pin = (switches & MEASURE_CC) >> 2;
+        if !matches!(pin, 1 | 2) || tx & TX_CC != pin || measure & MEAS_VBUS != 0 {
+            return Err(RouteError::WrongPin);
+        }
+        Self::check_vconn_isolation(switches)?;
+        self.write_checked(register::MEASURE, threshold.0, MEASURE_MASK)
+            .await
+    }
+
     /// Replace SLICE without touching the measurement comparator (DS Table 21).
     pub async fn set_slice(&mut self, dac: Dac, hysteresis: Hysteresis) -> Result<(), B::Error> {
         self.write(register::SLICE, dac.0 | ((hysteresis as u8) << 6))

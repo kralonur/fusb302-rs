@@ -1,6 +1,6 @@
 [package]
 name = "fusb302-pd"
-version = "0.1.0"
+version.workspace = true
 edition = "2024"
 description = "Checked USB Power Delivery framing and sink transport for the FUSB302B."
 license = "MIT OR Apache-2.0"
@@ -12,4 +12,13 @@ crc.workspace = true
 embedded-hal-async.workspace = true
 fusb302-driver.workspace = true
 thiserror = { workspace = true, default-features = false }
-usbpd-traits.workspace = true
+pd-phy.workspace = true
+pin-project-lite.workspace = true
+
+[dev-dependencies]
+pd-message.workspace = true
+pd-sink.workspace = true
+
+[target.'cfg(not(target_os = "none"))'.dev-dependencies]
+embassy-time = { workspace = true, features = ["mock-driver", "generic-queue-8"] }
+critical-section = { workspace = true, features = ["std"] }

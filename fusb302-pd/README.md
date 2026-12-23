@@ -95,7 +95,7 @@ select orientation, flush a live FIFO or make an active port passive.
 3. Call `start` with the SOP address, wire bytes (no CRC), access class and
    a monotonic millisecond clock. Use `Access::StartPd3Contract` for a new
    sink AMS under a PD3 explicit contract, **including cable traffic**.
-   SinkTxNG never turns into permission by waiting. A deferred attempt has
+   By default SinkTxNG never turns into permission by waiting. A deferred attempt has
    not written the FIFO. Service RX and reassess policy before another start.
 4. Call `poll` on interrupts, again while `rx_pending`, and periodically
    while waiting for TX confirmation. Use the same clock. Handle both the
@@ -114,50 +114,128 @@ select orientation, flush a live FIFO or make an active port passive.
    collision without a completed SOP by the confirmation deadline halts
    the session. No automatic retry is inferred from noise.
 
-## Using the sink with usbpd
+## Using the sink with pd-stack-rs
 
-`transport::Sink` implements [the pinned fork's Driver](https://github.com/kralonur/usbpd/blob/599547121e8ca0eee1ba776de86ede92dcee4a4f/usbpd-traits/src/lib.rs).
-Use the **same Git source and revision** for your protocol stack. Configure
-the attached sink as above, with SOP only. The adapter handles hardware
-retries, matching GoodCRC timing and up to two messages arriving during TX.
-It never passes cable traffic to the SOP protocol layer. Cable access and
-BIST are disabled by default.
+Use the application's `pd-sink` and `pd-message` from the
+[same Git revision](https://github.com/kralonur/pd-stack-rs/tree/22249645f967d7de43a4f338c81746d88b43fa1a)
+as `pd-phy`. Only the PHY is a normal stack dependency here. Configure
+the attached controller as above for SOP only, sink/UFP. Give it to
+`Sink` **instead of** running your own transport poll loop.
 
 ```rust
-use fusb302_driver::{Fusb302, tx::GatedBus};
-use fusb302_pd::transport::{Platform, Sink};
-use usbpd_traits::Driver;
+use core::{convert::Infallible, pin::pin};
+use fusb302_driver::tx::GatedBus;
+use fusb302_pd::transport::{Error, Platform, Sink};
+use pd_sink::{Config, Policy};
 
-fn attached_sink<B: GatedBus, P: Platform>(chip: Fusb302<B>, port: P) -> impl Driver {
-    Sink::new(chip, port)
+async fn attached<B: GatedBus, P: Platform>(
+    sink: &mut Sink<B, P>, policy: &mut impl Policy, config: Config<'_>,
+) -> Result<Infallible, pd_sink::Error<Error<B::Error>>> {
+    let mut phy = pin!(sink.phy());
+    pd_sink::run(&mut phy, policy, config).await
 }
 ```
 
-Implement `Platform` with a monotonic clock, a wait that wakes on interrupts
-**and** a short timer, and an AMS classifier. A Request that answers
-Source_Capabilities is a response; a new Request under an explicit PD3
-contract needs SinkTxOK. The wire bytes alone cannot tell them apart.
+Construct `Sink::new(chip, platform)` for one attachment. Supply only
+hardware-safe PDOs in `Config` and choose among offers in `Policy::select`.
+Reduce load on `Event::Transition`; only `Event::Contract` after PS_RDY
+authorizes the new supply. See the [5 V / 2 A simulated exchange](https://github.com/kralonur/fusb302-rs/blob/main/fusb302-pd/tests/transport/adapter.rs)
+for a concrete policy. The engine supplies MessageIDs and `TxMode`: only
+`StartAms` requires SinkTxOK at the final gate.
 
-`wait_for_vbus` and the final SOP transmit gate use `Platform::vbus_present`.
-The default checks VBUSOK, not voltage safety or attachment. DS Table 10
-lists a 4.0 V maximum threshold; Table 39 describes a 4.5 V transition.
-Do not infer a precise disconnect threshold from this bit. For independent
-sensing or low-voltage PPS, supply a fresh, contract-qualified decision
-(TC Table 4-3) or exclude those contracts. Fail closed on stale readings.
-This hook runs inside the bus lease: do not block or start another bus
+| Result of a normal send | Meaning |
+| --- | --- |
+| `Discarded` | A verified SOP frame came first and is queued for `receive` |
+| `Deferred` | `StartAms` was not submitted, so its MessageID stays unused |
+| `NoGoodCrc` | Submitted without a GoodCRC, or not worth sending any more |
+
+An ordinary message waits up to 10 ms for a busy line. A reply is due within
+tReceiverResponse (15 ms after the GoodCRC of the message it answers), but the
+adapter submits it up to 18 ms: late is better than the Soft Reset that
+follows no reply, and the partner waits at least 24 ms (PD Table 7.10). This
+includes queuing, policy and bus time, and is checked again under the bus
+lease. An independent PD2 command also uses `Normal`; it has no such limit.
+After submission a fault is an unacknowledged transmission, never permission
+to retry. The controller handles GoodCRC and retries.
+
+The adapter queues up to two crossing frames. Supply a 30-byte RX buffer;
+an undersized read remains pending with the frame intact until retried.
+There are no unchunked transfers, data-role or power-role swaps.
+
+### SinkTxOK on nonstandard Rd
+
+Default: BC_LVL 3, COMP clear with the open-line threshold. Before pinning
+the PHY, call `sink.configure_sink_tx(SinkTx::comparator(mdac, false)).await`
+for a board whose Rd makes SinkTxOK read as BC_LVL 2. Use
+`arbitration::SinkTx` and a `fusb302_driver::cc::Dac` chosen **for that
+board's Rd** between the two Rp levels. The driver checks the route,
+writes and verifies MEASURE, and allows 1 ms to settle. Now COMP high
+indicates permission. The platform must still independently detect detach.
+
+The second argument independently opts into a **nonstandard** stale
+SinkTxNG workaround; `SinkTx::standard(true)` enables it without MDAC.
+Both the advisory check and final gate require 100 ms of observed quiet
+before overriding. Power loss, activity, nonempty FIFOs, faults, missing
+CC, IRQ evidence, reset or submission invalidate the interval. This isn't
+proof of continuous silence between polls. Do not use it for compliance.
+
+Provide an Embassy time driver. `Platform::now` defaults to the engine's
+`Instant::now`; keep this clock domain. The controller has no wire timestamp:
+the adapter uses the IRQ sample before FIFO reads, not later queue delivery.
+`Platform::wait` must yield on an interrupt **or** a short timer (e.g. 1 ms).
+Bound bus and wake latency on hardware. `Platform::vbus_matches` must
+confirm vSafe5V or the disconnect threshold for the requested direction;
+return false on stale or indeterminate measurements. VBUSOK alone cannot
+establish either threshold (DS Tables 10, 39).
+
+The final SOP transmit gate uses `Platform::vbus_present` (default VBUSOK).
+For independent sensing or low-voltage PPS, supply a fresh, contract-qualified
+decision (TC Table 4-3) or exclude those contracts. Fail closed on stale
+readings. This hook runs inside the bus lease: do not block or start another
 transaction. It does not relax SinkTxOK, replace continuous supervision
 or expand the chip's 4–21 V recommended VBUS range (DS Tables 7–8).
 The lower-level equivalent is `Transport::start_with_vbus`.
 
-Supervise the session and use `Platform::on_halt` to signal the owner.
-Cancelling an idle receive wait is safe. Cancelling I/O or a submitted
-transmission requires recovery; the next call signals the halt and parks
-rather than repeating the operation in the stack's retry loop. After a
-sent or received Hard Reset the session ends. On transmit, I_HARDSENT or
-the 5 ms deadline completes the protocol request (PD §7.31.10.1); neither
-confirms that VBUS cycled. The application must handle transition to default
-and establish a fresh session. A Soft_Reset crossing TX is queued for the
-next receive; the transmit reports `Discarded`, not proof it was unsent.
+Keep the pinned PHY alive for the entire run. A policy timeout can cancel
+`receive` even partway through FIFO I/O: the PHY finishes that read on its
+next operation. Dropping the **session** during I/O or cancelling a submitted
+TX requires recovery. Supervise detach and faults independently; drop the run
+on detach or `Platform::on_halt`, reclaim the device with `Sink::into_parts`
+and quiesce before reuse. In normal operation a sent or received Hard Reset
+**does not end the session**. I_HARDSENT or the 5 ms deadline completes the
+signal request, not the VBUS cycle. The PHY forgets stale frames and cable
+state, cuts supervised VCONN, resets PD logic, flushes the FIFOs, restores
+CONTROL0/1/3 without replaying commands, checks register readback and drains
+latched interrupts. A packet that arrives after the flush is kept. The stack handles the transition to default, VBUS waits
+and renegotiation. Return to the default load on the policy reset event.
+
+The [simulated reset tests](tests/hard_reset.rs) get `NoResponse` at
+3915 ms after three resets on a plain charger. With a partner reset at
+100 ms and VBUS off/on at 130/500 ms, contracts occur at 30 and 530 ms
+in a single run. These times are model results, not measured hardware.
+
+### VCONN and cable traffic in pd-sink
+
+The default platform refuses `set_vconn` and plug traffic. Enable
+`Platform::VCONN_SWAP` only with an independent cutoff surviving detach,
+reset, faults and cancellation. The platform must authorize the route,
+trip current and ownership via `vconn_route`, verify rail rise **and**
+discharge with `vconn_matches`, and budget I²C and sensing time against
+the trait's limits. The driver checks the sink/UFP route and vSafe5V,
+programs OCP before switching the unused pin, bounds each rail wait to
+10 ms plus bus/wake latency and verifies the SOP′/SOP″ filters. Register
+readback is not voltage evidence. A local framing failure keeps supervised
+VCONN on: recovery verifies the same isolated pin and plug filters, checks
+rail evidence again and never writes the power switches. Hard Reset still
+cuts VCONN and reports the reset to the stack. BIST is refused while
+sourcing VCONN.
+
+Use the stack's swap and cable policy for normal discovery. `Phy::transmit`
+and `receive` preserve plug addresses and GoodCRC matching. SOP″ additionally
+requires `second_plug` confirmation for this active cable. The stack owns
+per-plug IDs. The fixed UFP cannot send DFP-only Cable Reset.
+The following standalone DFP diagnostics are **not** for concurrent use
+or for sharing MessageIDs with the stack.
 
 ### One SOP′ Discover Identity attempt
 
@@ -193,8 +271,10 @@ After an Identity ACK, authorize each `Sink::query_cable` separately
 with `Platform::allow_cable_query`. Keep `cable_ready` valid for the same
 attachment and uninterrupted VCONN tenure. Both checks run at the final
 bus gate and during the exchange. Revoke access permanently if roles,
-power or attachment change. These methods supplement the fork's `Driver`;
-the application must have exclusive access to the concrete sink.
+power or attachment change. `Sink::discover_cable` and `Sink::query_cable` require
+exclusive access to the concrete sink outside `pd_sink::run`. These handoffs
+require externally established DFP and VCONN roles and are refused while
+the PHY owns VCONN.
 
 | `CableQuery` | Eligibility and response | PD reference |
 | --- | --- | --- |
@@ -227,14 +307,17 @@ After delivering a carrier request, the adapter accepts one immediate
 fixed PDO 1 and measured vSafe5V, bound request-to-start latency including
 FIFO time, and arm an **independent** shutdown that survives lost I²C or
 a cancelled future. Otherwise leave it disabled. The adapter targets 45 ms,
-clears and checks BIST_MODE2, resets local PD logic and ends the session
-without sending Hard Reset. The supervisor owns transition to default.
+clears and checks BIST_MODE2 and restarts the attached controller without
+sending Hard Reset. This also handles peer resets before TX_START or during
+the carrier. Only verified recovery releases the cutoff. The stack treats
+completion or a received Hard Reset as a transition to default in the same
+session. Cancellation or uncertain shutdown leaves the cutoff armed.
 Entry must be within 300 ms of request GoodCRC; the carrier must last
 30–60 ms (DS Tables 22–23, 25, 28; PD §§7.31.6, 9.2.28.1.1, Table 7.10).
 
 ### BIST Test Data
 
-Immediately after `Driver::receive` delivers a policy-approved, nonduplicate
+Immediately after `Phy::receive` delivers a policy-approved, nonduplicate
 Test Data request, call `Sink::bist_test_data` explicitly. The mode is B31:28
 = 1000; ignore B27:0 (PD Table 6.23). The adapter requires a powered SOP-only
 sink with matching CC/TX, hardware GoodCRC and no VCONN. Implement
@@ -245,14 +328,20 @@ Independently supervise detach, reset, cancellation and stalled I²C.
 The controller acknowledges then discards incoming traffic. There is **no
 carrier timer**. Only tester Hard Reset followed by verified BIST_TMODE
 clear returns success (DS p. 12, Table 25; PD §§6.4.3.1, 9.2.28.2.1).
-Then transition to default. Every armed exit ends the session. On failure
-or cancellation keep supervision armed and verify shutdown before reuse.
+The adapter restarts the attached controller before releasing supervision.
+Policy still owes the transition to default. On failure or cancellation
+keep supervision armed and verify shutdown before reuse.
 Shared Capacity BIST is deprecated (§6.4.3.2).
 
 ## Recovery
 
-An unresolved collision, Hard Reset, uncertain I/O, malformed RX or cancelled in-flight
-operation halts the transport. Record `take_flags()` and use `into_device()`
+The pinned adapter recovers transient controller errors at a verified
+boundary, without inferring success. Bad frames are not counted as a
+chip failure when hardware verification succeeds. Bus failures, failed
+recovery and unsafe armed test states require the supervisor. At the raw `Transport` layer, unresolved collisions, Hard Reset,
+malformed RX or cancelled I/O leave the transport halted. Use
+`recover_attached` only for a known attached sink route with VCONN, toggle
+and BIST off. For an unknown electrical state, do not try to resume. Record `take_flags()` and use `into_device()`
 to reclaim the controller. This does not turn off VCONN or stop autonomous
 hardware actions. Quiesce the port before calling `transport::recover`.
 It requires TX, CC reception, toggle and VCONN off; it resets local PD
@@ -261,8 +350,8 @@ interrupts before reconfiguration. It does **not** send a Hard Reset,
 restore an electrical state, or authorize resuming a contract.
 
 The policy layer owns SOP MessageID counters, duplicate suppression, Soft_Reset
-responses, power transitions and attachment. No executor or timer crate is
-required. The host tests simulate I²C; they do not verify wire timing.
+responses, power transitions and attachment. The lower-level transport needs no particular
+executor or time driver. The host tests simulate I²C; they do not verify wire timing.
 
 ## Hardware validation
 

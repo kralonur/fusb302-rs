@@ -1,4 +1,5 @@
 #![no_std]
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
 #![forbid(unsafe_code)]
 #![doc = include_str!("../README.md")]
 
@@ -250,11 +251,11 @@ pub async fn read_frame<'a, B: I2c>(
 /// As with [`read_frame`], require exclusive FIFO ownership and a known
 /// packet boundary. This skips the STATUS read; never call on RX_EMPTY.
 /// Treat cancellation or an error as loss of alignment as in [`read_frame`].
-pub async fn read_nonempty<'a, B: I2c>(
+pub fn read_nonempty<'a, B: I2c>(
     device: &mut Fusb302<B>,
     buffer: &'a mut [u8; MAX_FRAME_BYTES],
-) -> Result<Frame<'a>, ReadError<B::Error>> {
-    read_packet(device, buffer, true).await
+) -> impl Future<Output = Result<Frame<'a>, ReadError<B::Error>>> {
+    read_packet(device, buffer, true)
 }
 
 /// Like [`read_nonempty`], but reject extended messages after the token and

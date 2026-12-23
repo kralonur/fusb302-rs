@@ -322,6 +322,61 @@ impl<B: I2c> Fusb302<B> {
         Ok(true)
     }
 
+    /// Restart an attached sink's PD logic without resetting the Type-C route.
+    /// Use only at a protocol recovery boundary with BIST off. Pass None
+    /// on Hard Reset (VCONN must be off). For a local FIFO error only,
+    /// an independently supervised VCONN source may pass the active CC and
+    /// whether SOP″ reception is enabled (SOP′ is mandatory in this case).
+    /// Never rewrites SWITCHES0 or re-enables lost power.
+    /// False means unsafe route or readback. Also check IRQs and live rails.
+    pub async fn restart_pd(
+        &mut self,
+        powered: Option<(crate::cc::Cc, bool)>,
+    ) -> Result<bool, B::Error> {
+        // DS Tables 16, 18–28. One nondestructive burst ends before RESET.
+        let mut cfg = self.read::<10>(register::SWITCHES0).await?;
+        let pin = cfg[1] & 3;
+        let route_ok = match powered {
+            None => cfg[0] & 0xfc == pin << 2,
+            Some((active, second)) => {
+                let other = 3 ^ pin;
+                pin == active as u8
+                    && cfg[0] == (pin | pin << 2 | other << 4)
+                    && cfg[1] & 0x10 == 0
+                    && cfg[5] & CONTROL1_SETTINGS == 1 | (u8::from(second) << 1)
+            }
+        };
+        if !matches!(pin, 1 | 2)
+            || !route_ok
+            || cfg[0] & pin == 0
+            || cfg[1] & 0x84 != register::AUTO_CRC
+            || cfg[2] & 0x40 != 0
+            || cfg[4] & 2 != 0
+            || cfg[5] & 0x70 != 0
+            || cfg[6] & 1 != 0
+            || cfg[7] & 0x38 != 0
+            || cfg[9] & 7 != 7
+        {
+            return Ok(false);
+        }
+        // Do not replay TX_START or SEND_HARD_RESET, even on a timeout.
+        cfg[4] &= CONTROL0_SETTINGS;
+        cfg[5] &= 3;
+        cfg[7] &= 7;
+        for (reg, value) in [
+            (register::RESET, crate::Reset::PdLogic as u8),
+            (register::CONTROL0, cfg[4] | 0x40),
+            (register::CONTROL1, cfg[5] | RX_FLUSH),
+            (register::CONTROL3, cfg[7]),
+        ] {
+            self.write(reg, value).await?;
+        }
+        let after = self.read::<10>(register::SWITCHES0).await?;
+        // Compare defined settings and require command bits to have cleared.
+        let masks = [0xff, 0xf7, 0x7f, 0xff, 0x6f, 0x77, 0xef, 0x7f, 0xff, 0x0f];
+        Ok((0..cfg.len()).all(|i| (cfg[i] ^ after[i]) & masks[i] == 0))
+    }
+
     /// Request TX FIFO flush without asserting TX_START (DS Table 22).
     pub async fn flush_tx(&mut self) -> Result<(), B::Error> {
         const TX_FLUSH: u8 = 1 << 6;
