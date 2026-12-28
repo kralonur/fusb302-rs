@@ -5,6 +5,8 @@ Power Delivery (PD) packets on your computer. Both Rust 2024 crates are
 `no_std`. Neither requires an allocator, a specific executor or a board
 support package.
 
+## Main features
+
 | Task | What you need |
 | --- | --- |
 | [Read registers](#read-the-controller), handle interrupts or use the FIFOs | [`fusb302-driver`](fusb302-driver/README.md) alone, no PD stack |
